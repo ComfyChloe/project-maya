@@ -1,8 +1,9 @@
 // Project Maya - nemochonk
-// Cross-vendor multi-GPU remote helper IPC over POSIX shared memory (/dev/shm).
+// Cross-vendor multi-GPU remote helper IPC over shared memory (/dev/shm on POSIX; a pagefile-backed named section,
+// Local\name, on Windows via CreateFileMappingW).
 // Allows any two maya-nemochonk builds (e.g. CUDA lead + AMD HIP helper, AMD HIP lead + NVIDIA CUDA helper,
 // CUDA/HIP + Intel SYCL helper, or two processes of the same backend) to share MoE experts across GPUs of
-// different vendors on a single Linux host with zero cross-vendor driver coupling.
+// different vendors on a single host with zero cross-vendor driver coupling.
 #pragma once
 
 #include <algorithm>
@@ -23,6 +24,14 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace nc {
@@ -919,6 +928,9 @@ struct NcRhRegion {
     bool        pinned_gpu = false;
     uint8_t *   base       = nullptr;
     size_t      bytes      = 0;
+#if defined(_WIN32)
+    void *      h_map      = nullptr;   // the named section (CreateFileMappingW); closed by close()
+#endif
     NcRhConfig  cfg        = {};
 
     NcRhHdr * hdr            = nullptr;
@@ -1013,6 +1025,17 @@ struct NcRhRegion {
         return (raw[0] == '/') ? raw : ("/" + raw);
     }
 
+#if defined(_WIN32)
+    // "/name" -> the local session's named object: Local\name (no filesystem object; freed when the last handle closes)
+    static std::wstring win_object_name(const std::string & name) {
+        std::wstring w = L"Local\\";
+        for (size_t i = 1u; i < name.size(); ++i) {
+            w.push_back((wchar_t) (unsigned char) name[i]);
+        }
+        return w;
+    }
+#endif
+
     void bind_ptrs(uint32_t n_layer, uint32_t n_exp, uint32_t L, uint32_t k, uint32_t max_T) {
         size_t o_jobs = 0, o_lmask = 0, o_hmask = 0, o_ord = 0, o_prof = 0;
         bytes = compute_layout(n_layer, n_exp, L, k, max_T, o_jobs, o_lmask, o_hmask, o_ord, o_prof,
@@ -1067,9 +1090,90 @@ struct NcRhRegion {
     bool open_lead(const std::string & shm_name, uint32_t n_layer, uint32_t n_exp, uint32_t L, uint32_t k,
                    uint32_t max_T, bool has_mtp, uint32_t mode, std::string & err) {
 #if defined(_WIN32)
-        (void) shm_name; (void) n_layer; (void) n_exp; (void) L; (void) k; (void) max_T; (void) has_mtp; (void) mode;
-        err = "cross-vendor remote helper (--rhelper) is currently Linux-only";
-        return false;
+        name = normalize_shm_name(shm_name);
+        if (!nc_rh_is_valid_shm_name(name)) { err = "rhelper: invalid shared memory name"; return false; }
+        NcRhConfig want_cfg{};
+        want_cfg.n_layer = n_layer;
+        want_cfg.n_exp   = n_exp;
+        want_cfg.L       = L;
+        want_cfg.k       = k;
+        want_cfg.max_T   = max_T;
+        want_cfg.has_mtp = has_mtp ? 1u : 0u;
+        want_cfg.mode    = mode;
+        if (!nc_rh_validate_config(want_cfg, err)) {
+            return false;
+        }
+        size_t o_jobs = 0, o_lmask = 0, o_hmask = 0, o_ord = 0, o_prof = 0;
+        size_t total_b = 0;
+        if (!compute_layout_checked(n_layer, n_exp, L, k, max_T, o_jobs, o_lmask, o_hmask, o_ord, o_prof,
+                                    off_lat, off_ids, off_wts, off_out, total_b) ||
+            total_b == 0u) {
+            err = "rhelper: shared memory layout overflow";
+            return false;
+        }
+        bytes = total_b;
+        // A pagefile-backed named section in this session (Local\): ERROR_ALREADY_EXISTS refuses a colliding name
+        // like O_EXCL does on POSIX.
+        HANDLE h = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                        (DWORD) ((uint64_t) bytes >> 32), (DWORD) ((uint64_t) bytes & 0xffffffffu),
+                                        win_object_name(name).c_str());
+        if (h == nullptr) {
+            err = "rhelper: CreateFileMapping(" + name + ") failed: " +
+                  std::to_string((unsigned long) ::GetLastError());
+            return false;
+        }
+        if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+            ::CloseHandle(h);
+            err = "rhelper: shared memory " + name + " already exists (refusing to overwrite colliding name)";
+            return false;
+        }
+        void * p = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+        if (p == nullptr) {
+            const DWORD e = ::GetLastError();
+            ::CloseHandle(h);
+            err = "rhelper: MapViewOfFile failed: " + std::to_string((unsigned long) e);
+            return false;
+        }
+        h_map      = h;
+        base       = reinterpret_cast<uint8_t *>(p);
+        is_creator = true;
+        unlinked   = false;
+        cfg        = want_cfg;
+        std::memset(base, 0, off_lat[0]);
+        bind_ptrs(n_layer, n_exp, L, k, max_T);
+        hdr->version = kNcRhVersion;
+        hdr->n_layer = n_layer;
+        hdr->n_exp   = n_exp;
+        hdr->L       = L;
+        hdr->k       = k;
+        hdr->max_T   = max_T;
+        hdr->has_mtp = has_mtp ? 1u : 0u;
+        hdr->mode    = mode;
+        hdr->bits_ready.store(0u, std::memory_order_relaxed);
+        hdr->helper_ready.store(0u, std::memory_order_relaxed);
+        hdr->lead_ready.store(0u, std::memory_order_relaxed);
+        hdr->quit.store(0u, std::memory_order_relaxed);
+        hdr->dead.store(0u, std::memory_order_relaxed);
+        hdr->job_seq.store(0ull, std::memory_order_relaxed);
+        hdr->done_seq.store(0ull, std::memory_order_relaxed);
+        hdr->graph_job_base.store(0ull, std::memory_order_relaxed);
+        hdr->pass_seq.store(0ull, std::memory_order_relaxed);
+        hdr->pack_seq32.store(0u, std::memory_order_relaxed);
+        hdr->gpu_timeout.store(0u, std::memory_order_relaxed);
+        hdr->helper_vram_total = 0ull;
+        hdr->helper_vram_free = 0ull;
+        hdr->helper_ws_bytes = 0ull;
+        hdr->helper_trunk_vram_bytes = 0ull;
+        hdr->helper_mtp_vram_bytes = 0ull;
+        hdr->helper_trunk_slots = 0ull;
+        hdr->helper_pcie_exps = 0ull;
+        hdr->helper_integrated = 0u;
+        hdr->profile_layers = 0u;
+        hdr->profile_flags = 0u;
+        hdr->helper_pci[0] = '\0';
+        std::atomic_thread_fence(std::memory_order_release);
+        hdr->magic = kNcRhMagic;
+        return true;
 #else
         name = normalize_shm_name(shm_name);
         if (!nc_rh_is_valid_shm_name(name)) { err = "rhelper: invalid shared memory name"; return false; }
@@ -1171,9 +1275,102 @@ struct NcRhRegion {
     bool open_helper(const std::string & shm_name, uint32_t exp_n_layer, uint32_t exp_n_exp,
                      uint32_t exp_L, uint32_t exp_k, int timeout_s, std::string & err) {
 #if defined(_WIN32)
-        (void) shm_name; (void) exp_n_layer; (void) exp_n_exp; (void) exp_L; (void) exp_k; (void) timeout_s;
-        err = "cross-vendor remote helper (--rhelper-serve) is currently Linux-only";
-        return false;
+        name = normalize_shm_name(shm_name);
+        if (!nc_rh_is_valid_shm_name(name)) { err = "rhelper-serve: invalid shared memory name"; return false; }
+        size_t o_jobs = 0, o_lmask = 0, o_hmask = 0, o_ord = 0, o_prof = 0;
+        size_t max_allowed_sz = 0;
+        size_t tmp_lat[kNcRhSlots] = {}, tmp_ids[kNcRhSlots] = {}, tmp_wts[kNcRhSlots] = {}, tmp_out[kNcRhSlots] = {};
+        if (!compute_layout_checked(exp_n_layer, exp_n_exp, exp_L, exp_k, kNcRhMaxT,
+                                    o_jobs, o_lmask, o_hmask, o_ord, o_prof,
+                                    tmp_lat, tmp_ids, tmp_wts, tmp_out, max_allowed_sz) ||
+            max_allowed_sz == 0u) {
+            err = "rhelper-serve: expected model dimensions overflow layout bounds";
+            return false;
+        }
+        const size_t hdr_page = align_page(sizeof(NcRhHdr));
+        const auto t0 = std::chrono::steady_clock::now();
+        HANDLE h = nullptr;
+        const std::wstring wname = win_object_name(name);
+        while ((h = ::OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, wname.c_str())) == nullptr) {
+            if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() >= timeout_s) {
+                err = "rhelper-serve: timed out waiting for lead shared memory " + name;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        void * hp = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, hdr_page);
+        if (hp == nullptr) {
+            const DWORD e = ::GetLastError();
+            ::CloseHandle(h);
+            err = "rhelper-serve: header MapViewOfFile failed: " + std::to_string((unsigned long) e);
+            return false;
+        }
+        const NcRhHdr * hptr = reinterpret_cast<const NcRhHdr *>(hp);
+        while (*(const volatile uint32_t *) &hptr->magic != kNcRhMagic) {
+            if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() >= timeout_s) {
+                ::UnmapViewOfFile(hp);
+                ::CloseHandle(h);
+                err = "rhelper-serve: timed out waiting for lead magic";
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t snap_ver = hptr->version;
+        NcRhConfig snap{};
+        snap.n_layer = hptr->n_layer;
+        snap.n_exp   = hptr->n_exp;
+        snap.L       = hptr->L;
+        snap.k       = hptr->k;
+        snap.max_T   = hptr->max_T;
+        snap.has_mtp = hptr->has_mtp;
+        snap.mode    = hptr->mode;
+        ::UnmapViewOfFile(hp);
+        std::string cfg_err;
+        if (snap_ver != kNcRhVersion || snap.n_layer != exp_n_layer || snap.n_exp != exp_n_exp ||
+            snap.L != exp_L || snap.k != exp_k || !nc_rh_validate_config(snap, cfg_err)) {
+            ::CloseHandle(h);
+            err = "rhelper-serve: model mismatch with lead process" + (cfg_err.empty() ? "" : (" (" + cfg_err + ")"));
+            return false;
+        }
+        size_t need = 0;
+        if (!compute_layout_checked(snap.n_layer, snap.n_exp, snap.L, snap.k, snap.max_T,
+                                    o_jobs, o_lmask, o_hmask, o_ord, o_prof,
+                                    off_lat, off_ids, off_wts, off_out, need) || need == 0u) {
+            ::CloseHandle(h);
+            err = "rhelper-serve: negotiated layout overflow";
+            return false;
+        }
+        void * pall = ::MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (pall == nullptr) {
+            const DWORD e = ::GetLastError();
+            ::CloseHandle(h);
+            err = "rhelper-serve: MapViewOfFile failed: " + std::to_string((unsigned long) e);
+            return false;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(pall, &mbi, sizeof mbi) == 0) {
+            ::UnmapViewOfFile(pall);
+            ::CloseHandle(h);
+            err = "rhelper-serve: VirtualQuery failed";
+            return false;
+        }
+        const size_t sec_bytes = (size_t) mbi.RegionSize;   // the section's size rounded up to a page
+        if (sec_bytes < need || sec_bytes >= need + 65536u) {
+            ::UnmapViewOfFile(pall);
+            ::CloseHandle(h);
+            err = "rhelper-serve: shared memory size mismatch (got " +
+                  std::to_string((unsigned long long) sec_bytes) + ", expected " +
+                  std::to_string((unsigned long long) need) + ")";
+            return false;
+        }
+        h_map      = h;
+        base       = reinterpret_cast<uint8_t *>(pall);
+        bytes      = need;
+        is_creator = false;
+        cfg        = snap;
+        bind_ptrs(snap.n_layer, snap.n_exp, snap.L, snap.k, snap.max_T);
+        return true;
 #else
         name = normalize_shm_name(shm_name);
         if (!nc_rh_is_valid_shm_name(name)) { err = "rhelper-serve: invalid shared memory name"; return false; }
@@ -1314,7 +1511,16 @@ struct NcRhRegion {
     }
 
     void close() {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        if (base) {
+            ::UnmapViewOfFile(base);
+            base = nullptr;
+        }
+        if (h_map) {
+            ::CloseHandle((HANDLE) h_map);
+            h_map = nullptr;
+        }
+#else
         if (base) {
             ::munmap(base, bytes);
             base = nullptr;
