@@ -1358,6 +1358,60 @@ def gpu_oom_line(tail: str) -> str:
     return ""
 
 
+# GLM link mode: helper lifecycle and error lines written to engine stderr (not server stdout). Forwarding them
+# with the "[maya] " prefix puts helper health status and error details into the container log for each run.
+HELPER_RELAY = ("glm helper link: started ", "glm helper link: ready ", "glm helper link: FAILED: ")
+
+
+# Shared prefix between the stderr line and engine ERR response (see src/core/glm_helper_health.hpp).
+HELPER_FAILED_PREFIX = "glm helper link: FAILED: "
+
+
+class HelperRelay:
+    """Tails the engine log from `offset` and prints matching HELPER_RELAY lines to stdout.
+
+    A background poller thread runs continuously while `drain()` performs a mutex-serialized synchronous catch-up
+    before returning engine errors or stopping the engine so FAILED lines appear before HTTP error responses without
+    duplicate output.
+    """
+
+    def __init__(self, log_path: str, offset: int, proc, poll: float = 0.5):
+        self.log_path = log_path
+        self.pos = offset
+        self.proc = proc
+        self.poll = poll
+        self.carry = b""
+        self.lock = threading.Lock()
+
+    def drain(self) -> None:
+        with self.lock:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(self.pos)
+                    chunk = f.read()
+            except OSError:
+                return
+            self.pos += len(chunk)
+            *lines, self.carry = (self.carry + chunk).split(b"\n")
+            for raw in lines:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith(HELPER_RELAY):
+                    print("[maya] " + line, flush=True)
+
+    def run(self) -> None:
+        while True:
+            ended = self.proc.poll() is not None
+            self.drain()
+            if ended:
+                break
+            time.sleep(self.poll)
+
+
+def relay_helper_lines(log_path: str, offset: int, proc, poll: float = 0.5) -> None:
+    """Run a standalone HelperRelay poller loop for callers without a StrataEngine."""
+    HelperRelay(log_path, offset, proc, poll).run()
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1387,6 +1441,9 @@ class StrataEngine:
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         track_spawned(self.proc)
+        self.helper_relay = HelperRelay(log, log_start, self.proc) if log else None
+        if self.helper_relay is not None:
+            threading.Thread(target=self.helper_relay.run, daemon=True).start()
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
@@ -1402,34 +1459,57 @@ class StrataEngine:
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
         self.stat = None                 # latest STAT line (cleared on reload/restart so Monitor tiers never go stale)
         self.stat_history = collections.deque(maxlen=120)
+        # (a start that hangs - a GPU driver wedged, a disk gone - left this read blocked forever, and the request
+        #  thread held its FIFO seat just as long: with capacity 1 every request after it queued behind a start that
+        #  would never come.  A generous ceiling (the all-RAM recipe's slowest measured start is ~6 minutes) that
+        #  kills the hung child - the read then ends, and the "exited before it was ready" error answers the request)
+        ready_s = float(os.environ.get("MAYA_START_TIMEOUT_S") or 1200)
+
+        def _ready_expired() -> None:
+            if self.max_context <= 0:
+                print(f"[maya] the engine did not become ready in {ready_s:g} s: killing it "
+                      "(a wedged start - see the engine's log)", flush=True)
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+
+        ready_timer = threading.Timer(ready_s, _ready_expired)
+        ready_timer.daemon = True
+        ready_timer.start()
         try:                             # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
-        for line in self.proc.stdout:
-            if line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, eq, v = kv.partition("=")
-                    if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
-                        continue             #  - is not facts: its words were the engine card's keys)
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("VRAM "):
-                part = gpu_map.parse(line)
-                if part:
-                    self.vram.append(part)
-            if line.startswith("READY"):
-                f = line.split()
-                self.max_context = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_pause = "pause" in f[2:]
-                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
-                break
+        try:
+            for line in self.proc.stdout:
+                if line.startswith("NOTE "):
+                    print("[maya] " + line[5:].strip(), flush=True)
+                if line.startswith("INFO "):
+                    for kv in line.split()[1:]:
+                        k, eq, v = kv.partition("=")
+                        if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
+                            continue             #  - is not facts: its words were the engine card's keys)
+                        self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                if line.startswith("VRAM "):
+                    part = gpu_map.parse(line)
+                    if part:
+                        self.vram.append(part)
+                if line.startswith("READY"):
+                    f = line.split()
+                    self.max_context = int(f[1])
+                    self.can_stop = "stop" in f[2:]
+                    self.can_pause = "pause" in f[2:]
+                    self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
+                    break
+        finally:
+            ready_timer.cancel()
         loading.set()
         if self.max_context <= 0:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
+            if self.helper_relay is not None:
+                self.helper_relay.drain()
             self.ended = True
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
@@ -1481,6 +1561,16 @@ class StrataEngine:
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
+
+    def engine_error(self, text: str) -> Exception:
+        """Convert an engine ERR line to an exception after draining helper log lines.
+
+        Helper failures prefixed with HELPER_FAILED_PREFIX map to EngineFault (HTTP 422, or 503 once output has
+        started) rather than ValueError (HTTP 400).
+        """
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
+        return EngineFault(text) if text.startswith(HELPER_FAILED_PREFIX) else ValueError(text)
 
     def stop(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
@@ -1696,6 +1786,8 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
         wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -1750,6 +1842,12 @@ class StrataEngine:
         if self.multi:
             return getattr(self._tls, "progress", None)
         return self.progress
+
+    def own_prefill_tok_s(self):
+        """This thread's prompt-read rate (tokens/s) from its own PP lines, or None."""
+        if self.multi:
+            return getattr(self._tls, "prefill_tok_s_mean", None)
+        return self.prefill_tok_s_mean
 
     def _parse_done(self, line):
         f = line.split()
@@ -1851,6 +1949,9 @@ class StrataEngine:
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
         think = f" think_budget={tb} think_end={te}" if isinstance(tb, int) and isinstance(te, int) and tb > 0 and \
             te >= 0 else ""
+        topen = sampling.get("_think_open")   # (NemoChonk: model emits [THINK] itself; count from there)
+        if think and isinstance(topen, int) and not isinstance(topen, bool) and topen >= 0:
+            think += f" think_open={topen}"
         also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
         if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
             think += f" think_end_also={also}"
@@ -2101,7 +2202,7 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._done_after_err()        # (maya-ds4 / maya-mm3 end the request with a DONE after it)
-                    raise ValueError(line[4:].strip())
+                    raise self.engine_error(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
@@ -2206,7 +2307,7 @@ class StrataEngine:
             if got.startswith(expect):
                 return got.strip()
             if got.startswith("ERR"):
-                raise ValueError(got[4:].strip())
+                raise self.engine_error(got[4:].strip())
 
     def wrap(self):
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
@@ -2230,6 +2331,7 @@ class StrataEngine:
             self._routes[rid] = q
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
+        self._tls.prefill_tok_s_mean = None             # (own_prefill_tok_s: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
@@ -2319,7 +2421,7 @@ class StrataEngine:
                         self.progress = self._tls.progress = (int(f[2]), int(f[3]),
                                                               int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
                                                               float(f[4]) if len(f) >= 5 else 0.0)
-                        self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
+                        self.prefill_tok_s_mean = self._tls.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                     if cancel.is_set():
                         return
                     yield None
@@ -2332,7 +2434,7 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR "):
                     done = True
-                    raise ValueError(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
+                    raise self.engine_error(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
@@ -2405,6 +2507,8 @@ class StrataEngine:
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
         try:
             if self.can_stop:                           # a request in flight ends at its next step first: QUIT
                 self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
@@ -2428,6 +2532,9 @@ class StrataEngine:
         except Exception:
             print(f"[maya] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
+        finally:
+            if getattr(self, "helper_relay", None) is not None:
+                self.helper_relay.drain()
 
 
 PICTURE_DIR_PREFIXES = ("maya-vision-", "maya-ds4-pictures-", "maya-hy4-pictures-", "maya-mm3-pictures-",
@@ -3539,6 +3646,7 @@ class RequestStat:
         self.arrived = None                             # when its request came in (it may wait in line a while)
         self.holding = False                            # it has the engine now (False: queued for its turn, or a slice)
         self.progress = None                            # its prompt read (read, total, reused, ms) - its own PP lines
+        self.prefill_tok_s_mean = None                  # its prompt-read rate (tokens/s) - its own PP lines
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -4601,17 +4709,20 @@ class Service:
         utils = [g.get("util") for g in now.get("gpus") or []] or [now.get("gpu_util")]
         return any(isinstance(u, (int, float)) and u > STALL_GPU_BUSY for u in utils)
 
+    def _tok_s_locked(self, now):
+        """status_lock held: aggregate decode tok/s over RATE_WINDOW_S across decoding requests, updating peak."""
+        if not self.status.get("busy"):
+            return 0.0
+        rate = sum(r.tok_s(now) for r in self.current_requests)
+        n = sum((r.samples[-1] if r.samples else r.base or (0, 0))[1] for r in self.current_requests)
+        self._note_peak(rate, n, now)
+        return rate
+
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds, summed over the requests decoding now.  0.0 while none is.
         Every reading is also the Monitor's live Decode figure, so one above the peak decode becomes the peak."""
         with self.status_lock:
-            if not self.status.get("busy"):
-                return 0.0
-            now = time.time()
-            rate = sum(r.tok_s(now) for r in self.current_requests)
-            n = sum((r.samples[-1] if r.samples else r.base or (0, 0))[1] for r in self.current_requests)
-            self._note_peak(rate, n, now)
-            return rate
+            return self._tok_s_locked(time.time())
 
     def _note_peak(self, tok_s, tokens, when):
         """The Monitor's peak decode (status_lock held): the highest decode rate it has shown - a running answer's live
@@ -4621,26 +4732,62 @@ class Service:
         if tok_s > 0 and tokens >= PEAK_MIN_TOKENS and (peak is None or tok_s > peak["tok_s"]):
             self.totals["peak_decode"] = {"tok_s": tok_s, "tokens": tokens, "time": when}
 
+    def _tok_s_mean_locked(self, now):
+        if not self.status.get("busy"):
+            return 0.0
+        r = self.latest_request if self.latest_request in self.current_requests else None
+        if r is None and self.current_requests:
+            r = next((x for x in reversed(self.live_requests) if x in self.current_requests),
+                     next(iter(self.current_requests)))
+        if r is None or r.first_token is None:
+            return 0.0
+        return r.generated / max(RATE_MIN_SPAN_S, now - r.first_token)
+
     def _tok_s_mean(self):
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
         with self.status_lock:
-            s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-        if not s.get("busy") or r is None:
-            return 0.0
-        return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
+            return self._tok_s_mean_locked(time.time())
+
+    def _sync_latest_locked(self):
+        """status_lock held: keep latest_request and summary status on a still-active request when one ends or yields."""
+        if self.latest_request is not None and self.latest_request.holding and self.latest_request in self.live_requests:
+            return
+        nxt = next((r for r in reversed(self.live_requests) if r.holding), None)
+        self.latest_request = nxt
+        if nxt is not None:
+            self.status.update(phase=nxt.phase, prompt_tokens=nxt.prompt_tokens, generated=nxt.generated,
+                               started=nxt.started if nxt.started is not None else self.status.get("started"),
+                               max_tokens=nxt.max_tokens)
+
+    def _prefill_tok_s_mean_locked(self):
+        """status_lock held: (aggregate reading rate, any_reading).  Sums active readers' per-request rates and drops
+        to (0.0, False) once nothing is reading so a finished reader never lingers while another request writes."""
+        if not self.status.get("busy"):
+            return 0.0, False
+        reading = [r for r in self.live_requests if r.holding and r.first_token is None]
+        if reading:
+            rates = [r.prefill_tok_s_mean for r in reading if r.prefill_tok_s_mean is not None]
+            if rates:
+                return float(sum(rates)), True
+            return getattr(self.engine, "prefill_tok_s_mean", None), True
+        if not self.live_requests and self.latest_request not in self.current_requests:
+            return getattr(self.engine, "prefill_tok_s_mean", None), True
+        return 0.0, False
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
-            reading = self.status.get("busy") and self.latest_request not in self.current_requests
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+            return self._prefill_tok_s_mean_locked()[0]
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
-        rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
+        # Single consistent snapshot under status_lock (including per-request sliding-window rate updates).
         with self.status_lock:
+            now = time.time()
+            rate = self._tok_s_locked(now)              # (first: a live rate above the peak is the peak in `totals`)
+            mean_rate = self._tok_s_mean_locked(now)
+            prefill_rate, any_reading = self._prefill_tok_s_mean_locked()
             s = dict(self.status)
             hist = list(self.history)
             totals = dict(self.totals)
@@ -4648,9 +4795,11 @@ class Service:
             active = self.active
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
             spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
-            live_reqs = list(self.live_requests)        # (every request in the server now: queued, reading or writing)
-        now = time.time()
-        progress = getattr(self.engine, "progress", None)
+            live_rows = [self._live_request(r, now) for r in self.live_requests]
+            latest_progress = (self.latest_request.progress
+                               if self.latest_request is not None and self.latest_request.holding else None)
+            reload = dict(self.reload) if self.reload else None
+        progress = latest_progress if latest_progress is not None else getattr(self.engine, "progress", None)
         # generating while any answer is being written, not only while the latest request is: with --parallel the
         # requests come and go, and the single status used to switch between them (reading, writing, reading...)
         if s.get("busy"):
@@ -4665,8 +4814,8 @@ class Service:
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(rate, 1) if state == "generating" else None,
-                "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
-                "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
+                "tok_s_mean": round(mean_rate, 1) if state == "generating" else None,
+                "prefill_tok_s_mean": prefill_rate if any_reading else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
@@ -4675,16 +4824,17 @@ class Service:
         # one entry per request in the server now (the Monitor's bars): each its own state - reading its prompt,
         # generating (with its phase) or queued for its turn - and its own figures; the single fields above follow the
         # latest request and switch between conversations when several answer at once
-        live["requests"] = [self._live_request(r, now) for r in live_reqs]
+        live["requests"] = live_rows
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
+        if engine.get("engine_kind") == "nemochonk":
+            # READY reports the capacity of the running engine, including CLI overrides.
+            engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
-        with self.status_lock:
-            reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         # the GLM engine's expert tiers (STAT lines): the latest reading and the recent series for the sparklines
         tiers = None
@@ -4720,6 +4870,7 @@ class Service:
         return {"id": r.id, "state": state, "phase": r.phase, "prompt_tokens": r.prompt_tokens,
                 "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prompt_reused": pr[2] if pr else None,
+                "prefill_tok_s_mean": r.prefill_tok_s_mean,
                 "generated": r.generated, "max_tokens": r.max_tokens,
                 "elapsed_s": round(now - since, 1) if since else None,
                 "tok_s": round(r.tok_s(now), 1) if state == "generating" else None}
@@ -5423,14 +5574,25 @@ class Service:
         smp = dict(sampling)
         if (sampling or {}).get("_think_end") in produced or (sampling or {}).get("_think_end_also", -1) in produced:
             smp.pop("_think_budget", None)
+            smp.pop("_think_open", None)
             smp.pop("_think_end", None)
             smp.pop("_think_end_also", None)
             smp.pop("_think_soft", None)
             smp.pop("_think_stops", None)
+            smp.pop("_engine_nc_soft", None)
         else:
-            smp["_think_budget"] = max(1, tb - len(produced))
-            if isinstance(smp.get("_think_soft"), int):
-                smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+            topen = (sampling or {}).get("_think_open")
+            if isinstance(topen, int) and not isinstance(topen, bool) and topen >= 0:
+                if topen in produced:
+                    used = len(produced) - 1 - produced.index(topen)
+                    smp.pop("_think_open", None)
+                    smp["_think_budget"] = max(1, tb - used)
+                    if isinstance(smp.get("_think_soft"), int):
+                        smp["_think_soft"] = max(1, smp["_think_soft"] - used)
+            else:
+                smp["_think_budget"] = max(1, tb - len(produced))
+                if isinstance(smp.get("_think_soft"), int):
+                    smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
         return smp
 
     def _closed_as_rendered(self, ids, produced, think_end):
@@ -5750,7 +5912,10 @@ class Service:
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none).
         # Not for a Qwen4 engine that closes it there itself (GEN think_soft: qwen4moe_chat.engine_closes_thinking)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
+        engine_nc_soft = bool((sampling or {}).get("_engine_nc_soft")) or (
+            (sampling or {}).get("_think_open") is not None and bool((sampling or {}).get("_think_stops")))
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) and \
+            not engine_nc_soft and \
             not qwen4moe_chat.engine_closes_thinking(self.template, sampling, getattr(self.engine, "info", None)) \
             else None
         # Qwen4: a <tool_call> in the reasoning ends it too (GEN think_end_also: the engine's budget ends there), and
@@ -5772,6 +5937,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+            closing = False
             act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
@@ -5833,6 +5999,9 @@ class Service:
                 if pausing:
                     done = getattr(self.engine, "last", None)
                     cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
+            except GeneratorExit:
+                closing = True
+                raise
             finally:
                 gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
                 if claimed and not (cut and not closed and act is None):
@@ -5840,6 +6009,10 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+                    # Closing at EOS or on disconnect skips the final merge below. Any resumed
+                    # request needs all its calls, including the DONE drained by gen.close().
+                    if closing and len(segments) > 1:
+                        self.engine.last = merge_calls(segments)
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
                     close_id = nc_cfg["end"]
@@ -5911,6 +6084,7 @@ class Service:
                 hold[1] = False
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
+                self._sync_latest_locked()
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
             hold[0] = False
@@ -5938,8 +6112,10 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
-                self.engine.restart()
+                # (the lock, the double check and the FIFO's capacity sync of ensure_engine - the bare restart here
+                #  raced a second seat holder restarting at the same time into a second engine process, the first
+                #  one left an orphan on the GPUs; the caller holds the FIFO: its seat was granted just above)
+                self.ensure_engine()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
         if len(segments) > 1:                           # the request's figures, over all its slices
@@ -6052,7 +6228,11 @@ class Service:
             return evs
         emb = getattr(self.embeddings, "path", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
-        # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
+        # disconnected must not have the PREVIOUS request's decode figures recorded as its own.  engine_last0 is
+        # the snapshot before the queue wait (a request that never gets its seat); once the seat is held the
+        # finally compares against `before` (the seat's snapshot, taken under the turn): a request that queued
+        # behind another one saw THAT one's DONE replace engine.last before its own turn, and with the stale
+        # pre-queue snapshot adopted it as its own figures otherwise (totals and the savings ledger double-counted)
         engine_last0 = getattr(self.engine, "last", None)
         calls: list[dict] = []                          # each finished engine call's DONE (segments()), merged at the end
         counted, my_started, my_first, queued = False, time.time(), None, False
@@ -6157,9 +6337,26 @@ class Service:
                                                "open": self.think_open_id, "end": self.think_close_ids[0],
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
                 elif nc_think:
-                    sampling = {**(sampling or {}),
-                                "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
-                                              "soft": soft, "hard": think_budget}}
+                    info = getattr(self.engine, "info", None) or {}
+                    if info.get("think_open") in (1, "1") and self.think_open_id is not None and self.think_end_id is not None:
+                        sampling = {**(sampling or {}), "_think_budget": think_budget,
+                                    "_think_end": self.think_end_id}
+                        # A prompt already ending in [THINK] starts open: omit _think_open so the engine tracks
+                        # think_budget immediately instead of waiting for a second [THINK].
+                        if not (ids and ids[-1] == self.think_open_id):
+                            sampling["_think_open"] = self.think_open_id
+                        if soft is not None:
+                            sampling["_think_soft"] = soft
+                            stops = getattr(self, "_think_stops", None)
+                            if stops is None:
+                                stops = self._think_stops = think_stop_tables(self.tok)
+                            if stops:
+                                sampling["_think_stops"] = stops
+                                sampling["_engine_nc_soft"] = True
+                    else:
+                        sampling = {**(sampling or {}),
+                                    "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
+                                                  "soft": soft, "hard": think_budget}}
                 elif budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if getattr(self, "q4_call_id", None) is not None:
@@ -6277,8 +6474,15 @@ class Service:
                             last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
-                            if pr:
-                                stat.progress = pr          # (this request's own prompt read: its Monitor bar)
+                            own_pre = getattr(self.engine, "own_prefill_tok_s", None)
+                            p_rate = (own_pre() if callable(own_pre)
+                                      else getattr(self.engine, "prefill_tok_s_mean", None))
+                            if pr or p_rate is not None:
+                                with self.status_lock:
+                                    if pr:
+                                        stat.progress = pr          # (this request's own prompt read: its Monitor bar)
+                                    if p_rate is not None:
+                                        stat.prefill_tok_s_mean = p_rate
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
@@ -6374,8 +6578,8 @@ class Service:
                                 # text no one swallows now (a literal </think> in the answer).  The keep path strips
                                 # the same keys for the same reason.
                                 sampling = {k: v for k, v in (sampling or {}).items()
-                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
-                                                         "_think_nc")}
+                                            if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
+                                                         "_think_stops", "_engine_nc_soft", "_think_nc")}
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
@@ -6412,8 +6616,8 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end",
-                                                             "_think_stops", "_think_nc")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
+                                                             "_think_stops", "_engine_nc_soft", "_think_nc")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
@@ -6448,7 +6652,10 @@ class Service:
                                 lp_wait.append(e)
                         stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
                         if quoted:
-                            held = ""           # (its own token is a marker's whole text: not a marker's start)
+                            # (its own token is a marker's whole text: not a marker's start.  The tail held back
+                            #  from earlier tokens can no longer grow into a stop string - this token's text stands
+                            #  between it and any completion - so it goes out ahead of it, not away)
+                            text, held = held + text, ""
                         elif stops:
                             held += text
                             hits = [(i, s) for s, i in ((s, held.find(s)) for s in stops) if i >= 0]
@@ -6620,7 +6827,7 @@ class Service:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
                     # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)
                     last_obj, last = getattr(self.engine, "last", None), {}
-                    if last_obj is not engine_last0:
+                    if last_obj is not (before if before is not None else engine_last0):
                         if last_obj is not None and (not calls or calls[-1] is not last_obj):
                             calls.append(last_obj)      # (the last call, closed before segments() saw its end)
                         last = merge_calls(calls) if calls else dict(last_obj or {})
@@ -6691,6 +6898,7 @@ class Service:
                     hold[1] = False
                     self.active -= 1
                 self.status["busy"] = self.active > 0
+                self._sync_latest_locked()
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
         was = parser.state
@@ -8357,6 +8565,13 @@ def make_handler(svc: Service):
                     self._json(ENGINE_ERROR_STATUS, engine_error_body(e, anthropic=path == "/v1/messages"))
             except EngineDied as e:
                 self._fail(503, "server_error", died_text(e))
+            except (RuntimeError, OSError) as e:
+                # (an engine restart that failed raises one of these off ensure_engine - the engine's own #351
+                #  promised the next request "starts it again or says why it cannot": this is the says-why half.
+                #  /models/load and /api/chat already caught it; without the clause the connection closed with no
+                #  answer, and an SDK cannot tell a restart failure from a crashed server)
+                traceback.print_exc()
+                self._fail(503, "server_error", f"the engine could not be started ({e})")
             except TemplateError as e:
                 # the chat template refusing the request it was handed (a message with an unknown role, or no role:
                 # serve/chat_template.jinja's raise_exception).  jinja2's exception is no ValueError, so it escaped
