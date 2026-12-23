@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import maya_names  # noqa: E402  (tools/) a setting under either of its names
+import nemochonk_kv as NCKV  # noqa: E402
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 import qwen4moe_setup as Q4S  # noqa: E402  (tools/) Qwen4-35B-A3B's own: its page figures, no family branch here
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa): what its engine serves today
@@ -75,7 +76,7 @@ QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 t
 QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 QWEN4MOE_OFF = {"images": False}
 QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
-# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
+# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
@@ -637,6 +638,13 @@ def qwen4moe_pictures(cfg: dict) -> bool:
     return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj")) and cfg.get("backend") != "intel"
 
 
+def qwen4moe_has_mmproj(cfg: dict) -> bool:
+    """Whether a Qwen4-35B-A3B config has a vision file available (active --mmproj or stashed mmproj_off, non-Intel)."""
+    return cfg.get("backend") != "intel" and (
+        qwen4moe_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
+    )
+
+
 _q4_mtp: dict = {}
 
 
@@ -782,13 +790,13 @@ def _choices(cfg: dict) -> dict:
         # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_pictures(cfg),
+        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
                 "images": nemochonk_has_mmproj(cfg),
-                "kv": list(NEMOCHONK_KV)}
+                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "glimmer":                     # (DFlash2 drafter: when the config's args carry --draft)
         return {"draft": ["auto", "off"] if flag(cfg.get("args") or [], "--draft") else ["off"],
                 "images": glimmer_has_mmproj(cfg), "kv": list(GLIMMER_KV)}
@@ -870,11 +878,10 @@ def settings_of(cfg: dict) -> dict:
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
-        kv = str(flag(args, "--kv", "auto")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
-        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv, draft=nemochonk_draft_of(args),
-                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
-                   prefill_chunk=_int(flag(args, "--prefill-chunk")),
+        kv = "custom" if NCKV.custom(args) else NCKV.normalize(flag(args, "--kv", "auto"))
+        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
+                   draft=nemochonk_draft_of(args),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "glimmer":                       # (maya-glimmer's own defaults where the config names none)
@@ -1029,7 +1036,7 @@ def apply(cfg: dict, settings: dict) -> dict:
              "glimmer": GLIMMER_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "qwen4moe":                              # (Qwen4-35B-A3B: what its engine does not have yet, said)
-        off = dict(QWEN4MOE_OFF, images=qwen4moe_pictures(cfg))   # (pictures: on where the config reads them)
+        off = dict(QWEN4MOE_OFF, images=qwen4moe_has_mmproj(cfg))   # (pictures: on where the config has --mmproj)
         not_yet = sorted(k for k in set(settings) & set(QWEN4MOE_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != off.get(k)
                          and not (k == "images" and not settings[k]))
@@ -1170,6 +1177,7 @@ def apply(cfg: dict, settings: dict) -> dict:
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
     elif fam == "nemochonk":
+        args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             if cfg.get("backend") == "intel":
@@ -1186,11 +1194,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             elif not s.get("images") and cur_mm:
                 out["mmproj_off"] = cur_mm
                 args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "auto").lower()
-        if kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: auto, F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
-        args = set_flag(args, "--kv", kv)
+        if s.get("kv") == "custom":
+            if not NCKV.profile(args, int(flag(args, "--max-context")), flag(args, "--backend", "cpu")):
+                raise ValueError("No custom NemoChonk KV cache in this configuration")
+        else:
+            kv = NCKV.normalize(s.get("kv") or "auto")
+            if kv not in NEMOCHONK_KV:
+                raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+            if "custom" in can["kv"]:
+                args = NCKV.without_profile(args)
+            args = set_flag(args, "--kv", kv)
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:
