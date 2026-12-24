@@ -2313,18 +2313,23 @@ def listing(root: Path, running: str | None) -> dict:
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
     nv_extra: dict = {}
+    nv_solo = None
     if backend == "intel":                       # (the NVIDIA card a mixed run uses as the experts helper: name it)
         try:
             import setup as SU2
             nv_extra = {int(g["index"]): g for g in (SU2.gpus() or [])}
+            nv_solo = next(iter(nv_extra.values()), None) if len(nv_extra) == 1 else None
         except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
             nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
-                nv = nv_extra.get(i) or {}
-                gpus.append({"index": i, "name": nv.get("name"), "vram_gb": nv.get("vram_gb")})
+                nv = nv_extra.get(i) or nv_solo or {}
+                nm = nv.get("name")
+                if nm and backend == "intel":
+                    nm += " (experts helper)"
+                gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
     return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
 
 
