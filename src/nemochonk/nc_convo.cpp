@@ -1096,6 +1096,10 @@ uint64_t convo::kept_bytes() const {
     return p_->kept_b;
 }
 
+int convo::keep_cap() const {
+    return p_->o.keep_max;
+}
+
 std::vector<int64_t> convo::point_positions() const {
     std::vector<int64_t> v = p_->live_positions();
     std::sort(v.begin(), v.end());

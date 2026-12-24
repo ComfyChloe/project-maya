@@ -136,6 +136,12 @@
 .gpumap .sw { background: var(--gm-c); }
 .gpumap .sw--free { background: transparent; }
 .gpurows { display: flex; flex-direction: column; gap: 2px; margin: 0 -10px; }
+.gpuram { display: grid; grid-template-columns: 140px minmax(0, 1fr) 120px; align-items: center; gap: 6px 16px;
+          margin: 8px -10px 0; padding: 10px 10px 0; border-top: 1px solid var(--st-line); }
+.rambar { display: flex; height: 18px; border-radius: 6px; overflow: hidden; background: var(--st-surface-3); }
+.gpumap.is-one .rambar { height: 22px; }
+.rambar__seg { display: block; height: 100%; min-width: 2px; flex: 0 1 0; background: var(--gm-kv);
+               transition: flex-grow 400ms var(--st-ease); }
 .gpurow__line { display: grid; grid-template-columns: 140px minmax(0, 1fr) 120px; align-items: center; gap: 6px 16px; width: 100%;
                 padding: 8px 10px; border: 0; border-radius: var(--st-r-row); background: transparent; color: inherit; text-align: left; }
 button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var(--st-surface-2); }

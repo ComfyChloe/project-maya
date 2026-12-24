@@ -104,6 +104,7 @@ class convo {
     // For the tests and the log.
     size_t                kept() const;
     uint64_t              kept_bytes() const;
+    int                   keep_cap() const;         // the configured cap besides the live conversation (0: off)
     std::vector<int64_t>  point_positions() const;  // the live conversation's, ascending
     uint64_t              point_bytes() const;
 

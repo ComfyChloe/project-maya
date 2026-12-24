@@ -596,6 +596,11 @@ function GpuMap({m}) {
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
+  // the conversations parked in RAM (qwen4moe / nemochonk STAT kv_kept*): how many, their RAM and the per-slot cap
+  const tn = (m.tiers && m.tiers.now) || {};
+  const keptN = tn.kv_kept, keptMb = tn.kv_kept_mb, keptCap = tn.kv_kept_cap;
+  const keptOn = keptCap != null && keptCap > 0 && keptMb != null;
+  const keptB = (keptMb || 0) * 1048576, ramTotal = (m.hardware || {}).ram_total || 0;
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
                                 segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, gpuRestLabel(m, g))}));
@@ -672,6 +677,12 @@ function GpuMap({m}) {
           ${o ? html`<div class="gpurow__detail">${gpuDetail(g, r.segs, m)}</div>` : null}</div>`;
       })}
     </div>
+    ${keptOn ? html`<div class="gpuram" title=${`Conversations parked in RAM (their whole state: KV and restore points), swapped back in when that chat returns. A slot keeps up to ${fmt(keptCap)} (Models page: Conversations parked in RAM).`}>
+      <span class="gpurow__name"><b>Kept conversations</b><span>parked in RAM · up to ${fmt(keptCap)} a slot</span></span>
+      <span class="gpurow__track"><span class="rambar" role="img" aria-label=${`Kept conversations: ${gb(keptB)} GB${ramTotal ? ` of ${gb(ramTotal, 0)} GB system RAM` : " in RAM"}, ${fmt(keptN)} kept`}>
+        <span class="rambar__seg" style=${`flex-grow:${keptB / (ramTotal || 1)}`}></span></span></span>
+      <span class="gpurow__used num"><b>${gb(keptB)} GB</b><span> · ${fmt(keptN)} kept</span></span>
+    </div>` : null}
     ${now ? html`<p class="card__note">${now}</p>` : null}
     ${hostNote ? html`<p class="card__note">${hostNote}</p>` : null}
     ${advice ? html`<p class="card__note card__note--tip">${advice}</p>` : null}

@@ -507,7 +507,7 @@ ms_tok=<f> kv_used=<f> kv_cap=<f>` after every 8th token (serve/test_engine_cont
 neither `vram_used` nor `ram_used`: without them the Monitor's tier card stays hidden (serve/web/monitor.js:296); with
 them an unknown kind gets GLM's tier set and serve/web/server.js:110-118 counts every expert in neither tier as read
 from the SSD. `tok_s` is this request's decode rate so far, `ms_tok` its inverse in milliseconds; `kv_used` and `kv_cap` are
-7.5's. A STAT line MUST NOT
+7.5's, as are `kv_kept`, `kv_kept_mb` and `kv_kept_cap` (the conversations parked in RAM). A STAT line MUST NOT
 come between a T and its LP.
 
 ### 4.7 DP (drafting)
@@ -795,6 +795,10 @@ the turn token itself.
   context * kv_per_input`), in MiB with 3 decimals.
 - STAT `kv_used=<MiB>`: what the conversation state holds now: every backend sequence, every restore point and the
   kept conversations set aside as bytes (7.3), in MiB with 3 decimals.
+- STAT `kv_kept=<n>`, `kv_kept_mb=<MiB>`, `kv_kept_cap=<n>`: the conversations parked in RAM now (all slots' kept
+  lists, 7.3): how many, the MiB they hold (the same bytes `kv_used` counts) and the cap a slot was started with
+  (`MAYA_Q4_SLOT_KEEP` / `MAYA_Q4_SLOT_CAP`, 0 when the setting is off). The Monitor's "What fills the GPU(s)" card
+  shows them on its Kept conversations row.
 - `kv_gb` / `kv_ctx` stay the server's, derived from the GPU log line (9.3); DONE keeps its ten fields. No server
   reader of `kv_cap` / `kv_used` exists yet: they reach `/metrics`' engine object (INFO) and the STAT values as they
   are, for the Monitor to show later.
