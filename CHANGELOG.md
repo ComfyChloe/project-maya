@@ -29,6 +29,9 @@ Local build: upstream v1.2.38 plus the branches that are not merged upstream.
 
 ### NemoChonk
 - `nc_rhelper` shared memory on Windows (Local named section via `CreateFileMappingW`; the POSIX path unchanged).
+- **Models page: KV streaming switch** (`--kv-streaming on|off`, with **Positions kept in VRAM** = `--kv-resident`):
+  off (the best): the whole KV cache in VRAM; on: the full cache history in pinned RAM with only the newest
+  positions in VRAM - for a context VRAM cannot hold. A config without the flag keeps the engine's own `auto`.
 
 ## v1.2.38 - 2026-12-23
 
