@@ -81,7 +81,8 @@ QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmpro
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
-                  "kv_streaming", "kv_resident", "prefill_when_idle", "prefill_when_idle_min", "slot_keep")
+                  "kv_streaming", "kv_resident", "prefill_when_idle", "prefill_when_idle_min", "slot_keep",
+                  "expert_cache")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 # Muse Glimmer 1.5 30B (maya-glimmer): its GGUF read in place with --model; pictures through llama.cpp's mtmd tower
@@ -902,6 +903,8 @@ def settings_of(cfg: dict) -> dict:
                    prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
                    prefill_when_idle_min=_int(flag(args, "--prefill-when-idle-min"), 512),
                    slot_keep=_slot_keep_of(env, ("NC", "Q4")),
+                   expert_cache=(None if str(flag(args, "--expert-cache") or "").strip().lower() in ("", "auto")
+                                 else _int(flag(args, "--expert-cache"))),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "glimmer":                       # (maya-glimmer's own defaults where the config names none)
@@ -1292,11 +1295,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             cur = str(flag(args, "--kv-streaming") or "").lower()
             if want and cur != "on":
                 args = set_flag(args, "--kv-streaming", "on")
-            elif not want and cur == "on":
-                args = set_flag(args, "--kv-streaming", "off")
+            elif not want:
+                if cur == "on":
+                    args = set_flag(args, "--kv-streaming", "off")
+                args = drop_flag(args, "--kv-resident")
             kr = _num(s, "kv_resident", 256, 1048576, "Positions kept in VRAM")
             if want:
                 args = set_flag(args, "--kv-resident", kr) if kr is not None else drop_flag(args, "--kv-resident")
+        if "expert_cache" in settings:
+            ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
+            args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:
@@ -2304,11 +2312,19 @@ def listing(root: Path, running: str | None) -> dict:
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
+    nv_extra: dict = {}
+    if backend == "intel":                       # (the NVIDIA card a mixed run uses as the experts helper: name it)
+        try:
+            import setup as SU2
+            nv_extra = {int(g["index"]): g for g in (SU2.gpus() or [])}
+        except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
+            nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
-                gpus.append({"index": i, "name": None, "vram_gb": None})
+                nv = nv_extra.get(i) or {}
+                gpus.append({"index": i, "name": nv.get("name"), "vram_gb": nv.get("vram_gb")})
     return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
 
 
