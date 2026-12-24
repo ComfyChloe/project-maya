@@ -1213,6 +1213,7 @@ int run(int argc, char ** argv) {
     nc::serve_options so;
     so.arch = hp.arch;
     so.kv = a.kv.identity();
+    so.kv_resident = a.kv_resident;   // (KV streaming: INFO kv_resident, the Monitor's VRAM window)
     so.mtp = bi.mtp;
     so.draft.mtp = bi.mtp;
     so.draft.lookup = want_lookup && (env_i64("MAYA_NC_LOOKUP", 0, 1, 1) != 0);

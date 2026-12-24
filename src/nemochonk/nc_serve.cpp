@@ -1000,6 +1000,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     // the conversation state's size (7.5): kv_cap, one conversation at the full context; the watchdog (1.6)
     l += " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " watchdog_s=" + strf("%g", std::max(0.0, opt.watchdog_s));
+    if (opt.kv_resident > 0) {
+        l += strf(" kv_resident=%lld", (long long) opt.kv_resident);   // (KV streaming: the cells each layer keeps in VRAM)
+    }
     // where the weights are read from (ik2's INFO path=, the same key with this build's one value)
     l += " path=" + token_safe(opt.path);
     if (!opt.end_ids.empty()) {
