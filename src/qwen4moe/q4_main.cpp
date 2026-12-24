@@ -2012,6 +2012,7 @@ int run(int argc, char ** argv) {
     q4::serve_options so;
     so.arch           = hp.arch;
     so.kv             = a.kv;
+    so.kv_resident    = a.kv_resident;   // (KV streaming: INFO kv_resident, the Monitor's VRAM window)
     so.spec           = dc.name();
     so.mtp            = dc.mtp && bi.mtp;
     so.draft.mtp      = so.mtp;

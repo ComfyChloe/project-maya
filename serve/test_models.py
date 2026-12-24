@@ -2034,6 +2034,44 @@ class Ablate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Positions kept in VRAM"):
             M.apply(cfg, {"kv_streaming": True, "kv_resident": 10})
 
+    def test_qwen4_kv_streaming_setting(self):
+        """--kv-streaming on|off and --kv-resident on Qwen4 (the Models page's KV streaming switch: off, the whole
+        cache in VRAM; on, the newest positions in VRAM and the full history in pinned RAM) - a quantized CUDA cache
+        only, and --kv-streaming on with a q8 cache is a setting, not a custom cache profile."""
+        cfg = {
+            "exe": str(self.d / "maya-qwen4moe"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "q4.gguf"), "--max-context", "131072",
+                     "--kv", "q8", "--gpus", "0,1"],
+            "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl"},
+        }
+        self.assertTrue(M.choices(cfg)["kv_streaming"])
+        s = M.settings_of(cfg)
+        self.assertEqual((s["kv"], s["kv_streaming"], s["kv_resident"]), ("q8", False, None))
+        on = M.apply(cfg, {"kv_streaming": True, "kv_resident": 140000})
+        self.assertEqual(M.flag(on["args"], "--kv-streaming"), "on")
+        self.assertEqual(M.flag(on["args"], "--kv-resident"), "140000")
+        so = M.settings_of(on)
+        self.assertEqual((so["kv"], so["kv_streaming"], so["kv_resident"]), ("q8", True, 140000))
+        self.assertEqual(M.apply(on, so)["args"], on["args"])                # (the page's round trip)
+        auto = M.apply(cfg, {"kv_streaming": True, "kv_resident": ""})     # (empty: the engine's own 4096)
+        self.assertEqual(M.flag(auto["args"], "--kv-streaming"), "on")
+        self.assertIsNone(M.flag(auto["args"], "--kv-resident"))
+        off = M.apply(on, {"kv_streaming": False})
+        self.assertEqual((M.flag(off["args"], "--kv-streaming"), M.flag(off["args"], "--kv-resident")), ("off", None))
+        self.assertFalse(M.settings_of(off)["kv_streaming"])
+        auto_in = dict(cfg, args=cfg["args"] + ["--kv-streaming", "auto"])
+        self.assertTrue(M.settings_of(auto_in)["kv_streaming"])            # (the engine's auto counts as on)
+        self.assertEqual(M.apply(auto_in, {})["args"], auto_in["args"])    # (left alone on an unrelated save)
+        self.assertFalse(M.choices(M.apply(cfg, {"kv": "f16"}))["kv_streaming"])
+        with self.assertRaisesRegex(ValueError, "KV streaming needs a quantized KV cache"):
+            M.apply(cfg, {"kv": "f16", "kv_streaming": True})
+        with self.assertRaisesRegex(ValueError, "Positions kept in VRAM"):
+            M.apply(cfg, {"kv_streaming": True, "kv_resident": 10})
+        cpu = dict(cfg, backend="cpu", args=[a if a != "cuda" else "cpu" for a in cfg["args"]])
+        self.assertFalse(M.choices(cpu)["kv_streaming"])
+
     def test_smart_prefill_scheduler_setting(self):
         """--prefill-when-idle on|off and --prefill-when-idle-min N: the Models page's smart prefill scheduler (a
         prompt chunk of at least N tokens waits while a conversation decodes; smaller fresh reads go at once)."""

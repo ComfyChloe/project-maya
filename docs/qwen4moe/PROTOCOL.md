@@ -248,7 +248,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `think` | server.py:5289-5290 | 1 | Inkling 2's `think_*` segment keys | never |
 | `reserve_short` | server.py:1224-1234 | int (MiB) | the VRAM reserve came out short: start once more | later (GPU) |
 | `arena_mib` | server.py:8524 (`warn_tight_ram`) | int | RAM pinned for the GPU | later (GPU) |
-| `kv_resident` | settings.js:525-526, 539; monitor.js:188 | int | KV streaming window | absent from INFO. See the startup log for requested cells per layer per slot. |
+| `kv_resident` | settings.js:525-526, 539; monitor.js:188 (`showWin`, the context bar's VRAM window); gpuDetail's KV line | int | KV streaming: the cells each layer keeps in VRAM (the resident window) | present from INFO when `--kv-streaming on\|auto` (`kv_resident` omitted: no streaming, the whole cache in VRAM) |
 | `gpu_commit_capped_gb`, `pagefile_hint_gb` | `/v1/status` (server.py:4274-4278); monitor.js:37-38 | float | Windows' commit limit capped the RAM tier | later (Windows) |
 | `helper_*`, `lane`, `engram_lookups`, `room_*` | monitor.js:300-301, 326, 335; maya.py:10797-10876 | various | GLM / DeepSeek / Hy4 only | never |
 | `eos` | serve/test_qwen4moe_contract.py (no server reader yet) | comma list | the engine's end set, ascending (section 4.4) | **day one**: llama.cpp's set, or `--eos` |

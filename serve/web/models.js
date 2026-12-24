@@ -700,7 +700,12 @@ function qwen4moeFields(m, d, s, ch, gpus) {
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
+      contextRow(m, d, ch,
+        cpu ? {host: kb.cpu}
+        : d.kv_streaming ? (Number(d.kv_resident) ? {win: Number(d.kv_resident), whole: true, ram: kb[kv]} : {})
+        : {vram: kb[kv]},
+        cpu ? [] : ["kv", "parallel", "draft", "kv_streaming", "kv_resident"],
+        null, d.kv_streaming ? "KV streaming: the full cache history stays in pinned RAM, only the newest positions in VRAM." : null),
       html`<${Row} label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
@@ -725,7 +730,15 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         hint=${s.kv === "custom" ? "Choosing Q8 or F16 replaces the custom cache options in this configuration."
           : cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
           : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`,
+      m.choices.kv_streaming === false ? null :
+      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
+        hint=${d.kv_streaming ? `The full attention cache history lives in pinned RAM (about ${fmt(kb[kv])} KB a context token) with only the newest positions of each layer in VRAM: each token past that window reads the rest over the bus.`
+          : "Off: the whole attention cache in VRAM. On: the full cache history in pinned RAM, only the newest positions in VRAM - for a context VRAM cannot hold."}>
+        below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
+          <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="4096" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
+        warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 4,096."}>
+        <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."

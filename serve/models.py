@@ -73,7 +73,7 @@ CONTEXT_TESTED_DEFAULT = 262144
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "kv_streaming", "kv_resident", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
                  "prefill_when_idle", "prefill_when_idle_min", "slot_keep")
 QWEN4MOE_OFF = {"images": False}
 QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
@@ -792,8 +792,11 @@ def _choices(cfg: dict) -> dict:
         # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
+        kvs = str(flag(cfg.get("args") or [], "--kv", "f16")).lower()
+        streamable = cfg.get("backend") == "cuda" and (Q4S.custom_kv_args(cfg.get("args")) or kvs in ("q8", "q8_0", "int8", "q4_0", "k8v4"))
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else []),
+                "kv_streaming": streamable,   # (the Models page's KV streaming switch: --kv-streaming on|off, CUDA quantized)
                 "prefill_when_idle": True,   # (the Models page's smart prefill scheduler switch)
                 "slot_keep": True}            # (conversations parked in RAM: MAYA_Q4_SLOT_KEEP / _SLOT_CAP)
     if family(cfg) == "nemochonk":
@@ -880,6 +883,8 @@ def settings_of(cfg: dict) -> dict:
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
+                   kv_streaming=str(flag(args, "--kv-streaming") or "").lower() in ("on", "auto"),
+                   kv_resident=_int(flag(args, "--kv-resident")),
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
@@ -1196,6 +1201,24 @@ def apply(cfg: dict, settings: dict) -> dict:
                 args += ["--kv", kv]
             elif kv == "q8" or "--kv" in args:
                 args = set_flag(args, "--kv", kv)
+        if "kv_streaming" in settings:
+            # (--kv-streaming on: the whole cache history in pinned RAM, the newest positions in VRAM; auto: the
+            #  engine's own up to 32768; off: all in VRAM. CUDA with a quantized cache: q8, q4_0, k8v4, KVarN)
+            want = bool(settings.get("kv_streaming"))
+            cur = str(flag(args, "--kv-streaming") or "").lower()
+            if want and cur not in ("on", "auto"):
+                if cfg.get("backend") != "cuda":
+                    raise ValueError("KV streaming: the CUDA backend only")
+                args = set_flag(args, "--kv-streaming", "on")
+            elif not want and cur in ("on", "auto"):
+                args = set_flag(args, "--kv-streaming", "off")
+            kr = _num(s, "kv_resident", 256, 1048576, "Positions kept in VRAM")
+            if want:
+                args = set_flag(args, "--kv-resident", kr) if kr is not None else drop_flag(args, "--kv-resident")
+            elif cur in ("on", "auto"):
+                args = drop_flag(args, "--kv-resident")
+        if str(flag(args, "--kv-streaming") or "").lower() in ("on", "auto") and kv in ("f16", "fp16"):
+            raise ValueError("KV streaming needs a quantized KV cache: pick Q8, or turn KV streaming off")
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:

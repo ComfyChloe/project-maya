@@ -595,18 +595,14 @@ def custom_kv_args(args) -> list:
             i += 2
         else:
             i += 1
-    streaming_off = False
-    for f, v in pairs:
-        if f == "--kv-streaming":
-            streaming_off = v.lower() == "off"
 
     def is_custom(flag: str, val: str) -> bool:
         lv = val.lower()
         if flag == "--kv":
             return lv in ("f32", "q4_0", "q4", "k8v4") or bool(re.fullmatch(r"kvarn[2-8]", lv))
-        if flag == "--kv-streaming" and lv == "off":
-            return False
-        if flag == "--kv-resident" and (streaming_off or lv == "0"):
+        # (the streaming family is the Models page's own setting now: --kv-streaming on with a q8 cache is not a
+        #  custom cache profile; a real profile - KVarN, q4_0, tails - is still custom and keeps these flags beside it)
+        if flag in ("--kv-streaming", "--kv-resident", "--kv-prefetch", "--kv-host-dma", "--kv-host-register"):
             return False
         return True
 
