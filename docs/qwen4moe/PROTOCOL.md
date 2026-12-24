@@ -797,8 +797,10 @@ the turn token itself.
   kept conversations set aside as bytes (7.3), in MiB with 3 decimals.
 - STAT `kv_kept=<n>`, `kv_kept_mb=<MiB>`, `kv_kept_cap=<n>`: the conversations parked in RAM now (all slots' kept
   lists, 7.3): how many, the MiB they hold (the same bytes `kv_used` counts) and the cap a slot was started with
-  (`MAYA_Q4_SLOT_KEEP` / `MAYA_Q4_SLOT_CAP`, 0 when the setting is off). The Monitor's "What fills the GPU(s)" card
-  shows them on its Kept conversations row.
+  (`MAYA_Q4_SLOT_KEEP` / `MAYA_Q4_SLOT_CAP`, 0 when the setting is off). `kv_kept_tok=<n>,<n>,...` and
+  `kv_kept_mib=<MiB>,<MiB>,...`: the same parked conversations one by one (tokens and MiB, commas, the same order).
+  The Monitor's "What fills the GPU(s)" card shows the totals on its Kept conversations row; its Context card lists
+  each one (the same bar chart), behind the Show kept button.
 - `kv_gb` / `kv_ctx` stay the server's, derived from the GPU log line (9.3); DONE keeps its ten fields. No server
   reader of `kv_cap` / `kv_used` exists yet: they reach `/metrics`' engine object (INFO) and the STAT values as they
   are, for the Monitor to show later.

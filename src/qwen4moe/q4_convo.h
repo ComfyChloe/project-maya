@@ -105,6 +105,8 @@ class convo {
     size_t                kept() const;
     uint64_t              kept_bytes() const;
     int                   keep_cap() const;         // the configured cap besides the live conversation (0: off)
+    std::vector<int64_t>  kept_tokens() const;      // each parked conversation's tokens, in kept order (the Monitor's list)
+    std::vector<uint64_t> kept_sizes() const;       // each parked conversation's bytes, the same order
     std::vector<int64_t>  point_positions() const;  // the live conversation's, ascending
     uint64_t              point_bytes() const;
 

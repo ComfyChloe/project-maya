@@ -180,6 +180,7 @@ function RightNow({m}) {
 // the prompt the conversation cache already held (reused), the prompt read new and what was written - of the request being
 // answered, else of the last one; GLM's KV streaming keeps the first kv_resident positions of each layer in VRAM
 function ContextCard({m}) {
+  const [keptOpen, setKeptOpen] = useState(false);
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const max = eng.max_context || 0;
   if (!max) return null;
@@ -212,8 +213,14 @@ function ContextCard({m}) {
                             : `VRAM window: a chat up to ${W} tokens keeps its whole cache in GPU memory. A longer one keeps it in RAM, ${W} tokens of it in GPU memory and the rest copied in when needed.`)
     : "What the model holds at once: the chat, its files and tool results. A chat longer than this is refused: start a new one, or give the model a bigger context.";
   const aria = `${fmt(used)} of ${fmt(max)} tokens in use` + segs.map((s) => `, ${s.label.toLowerCase()} ${fmt(s.n)}`).join("");
+  // the conversations parked in RAM, each one (STAT kv_kept_tok / kv_kept_mib): the same bar chart as the live context
+  const tn = (m.tiers && m.tiers.now) || {};
+  const keptTok = typeof tn.kv_kept_tok === "string" && tn.kv_kept_tok ? tn.kv_kept_tok.split(",").map(Number) : [];
+  const keptMib = typeof tn.kv_kept_mib === "string" && tn.kv_kept_mib ? tn.kv_kept_mib.split(",").map(Number) : [];
+  const kept = keptTok.map((t, i) => ({t, mib: keptMib[i] || 0})).filter((k) => k.t > 0).sort((a, b) => b.t - a.t);
   return html`<section class="card" aria-label="Context">
-    <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${what || ""}</span></div>
+    <div class="card__head"><span class="card__title">Context</span><span class="card__sub">${what || ""}</span>
+      ${kept.length ? html`<button type="button" class="btn btn--secondary btn--sm" aria-expanded=${String(keptOpen)} onClick=${() => setKeptOpen(!keptOpen)}>${keptOpen ? "Hide kept" : `Show kept (${fmt(kept.length)})`}</button>` : null}</div>
     <div class="ctx__nums"><span class="ctx__big num">${fmt(used)}<small>/ ${fmt(max)} tokens</small></span>
       <span class="ctx__pct num"><b>${pct > 0 && pct < 0.1 ? "< 0.1" : fmt(pct, pct > 0 && pct < 10 ? 1 : 0)}%</b> used · ${fmt(free)} left</span></div>
     <div class=${`ctx__track${showWin ? " ctx__track--win" : ""}`}>
@@ -222,6 +229,18 @@ function ContextCard({m}) {
         <span style=${`flex-grow:${free}`}></span></div></div>
     <div class="legend">${segs.map((s) => html`<span><i class=${`sw sw--${s.k}`}></i>${s.label} <b class="num">${fmt(s.n)}</b></span>`)}
       <span><i class="sw sw--free"></i>Free <b class="num">${fmt(free)}</b></span></div>
+    ${keptOpen && kept.length ? html`<div class="ctx-kept">
+      <span class="ctx-kept__head">Kept conversations in RAM · ${fmt(kept.length)}${+tn.kv_kept_cap ? ` · up to ${fmt(tn.kv_kept_cap)} a slot` : ""}</span>
+      ${kept.map((k) => {
+        const u = Math.min(max, k.t), fr = Math.max(0, max - u), pc = (100 * u) / max;
+        return html`<div class="ctx-kept__item">
+          <div class="ctx-kept__nums"><span><b>${fmt(u)}</b> / ${fmt(max)} tokens</span>
+            <span>${pc > 0 && pc < 0.1 ? "< 0.1" : fmt(pc, pc > 0 && pc < 10 ? 1 : 0)}% of the context · ${gb(k.mib * 1048576)} GB in RAM</span></div>
+          <div class="ctxbar" role="img" aria-label=${`${fmt(u)} of ${fmt(max)} tokens kept`}>
+            <span class="ctxbar__kept" style=${`flex-grow:${u}`}></span><span style=${`flex-grow:${fr}`}></span></div>
+        </div>`;
+      })}
+    </div>` : null}
     <p class="card__note card__note--tip">${note} ${where}</p>
   </section>`;
 }

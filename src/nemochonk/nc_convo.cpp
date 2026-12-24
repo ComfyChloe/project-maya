@@ -1100,6 +1100,24 @@ int convo::keep_cap() const {
     return p_->o.keep_max;
 }
 
+std::vector<int64_t> convo::kept_tokens() const {
+    std::vector<int64_t> v;
+    v.reserve(p_->kept.size());
+    for (const auto & c : p_->kept) {
+        v.push_back((int64_t) c.hist.size());
+    }
+    return v;
+}
+
+std::vector<uint64_t> convo::kept_sizes() const {
+    std::vector<uint64_t> v;
+    v.reserve(p_->kept.size());
+    for (const auto & c : p_->kept) {
+        v.push_back(c.bytes());
+    }
+    return v;
+}
+
 std::vector<int64_t> convo::point_positions() const {
     std::vector<int64_t> v = p_->live_positions();
     std::sort(v.begin(), v.end());

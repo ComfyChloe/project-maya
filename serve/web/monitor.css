@@ -105,6 +105,12 @@
 .ctxbar__reused, .sw.sw--reused { background: var(--st-accent); }
 .ctxbar__fresh, .sw.sw--fresh { background: var(--st-info); }
 .ctxbar__written, .sw.sw--written { background: var(--st-ok); }
+.ctxbar__kept, .sw.sw--kept { background: var(--st-accent); }
+.ctx-kept { display: flex; flex-direction: column; gap: 10px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--st-line); }
+.ctx-kept__head { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.ctx-kept__item { display: flex; flex-direction: column; gap: 4px; }
+.ctx-kept__nums { display: flex; align-items: baseline; gap: 4px 14px; flex-wrap: wrap; font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.ctx-kept__nums b { font-weight: 600; color: var(--st-ink); }
 
 /* the experts' tiers */
 .tierbar { display: flex; gap: 2px; height: 14px; border-radius: var(--st-r-pill); overflow: hidden; background: var(--st-surface-3); }

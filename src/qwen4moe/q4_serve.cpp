@@ -1579,20 +1579,36 @@ struct serve_session::impl {
         // conversation's `cv` is not used then: n_par > 1 has every slot its own)
         uint64_t kept = 0, kept_n = 0;
         int      cap  = 0;
+        std::string ktok, kmib;   // (the Monitor's kept list: each one's tokens and MiB, commas, the same order)
+        const auto  add = [&](const convo & c) {
+            const std::vector<int64_t>  t = c.kept_tokens();
+            const std::vector<uint64_t> b = c.kept_sizes();
+            for (size_t i = 0; i < t.size() && i < b.size(); ++i) {
+                if (!ktok.empty()) {
+                    ktok += ",";
+                    kmib += ",";
+                }
+                ktok += std::to_string((long long) t[i]);
+                kmib += num((double) b[i] / (1u << 20), 3);
+            }
+        };
         if (n_par > 1) {
             for (const auto & sp : slots) {
                 kept += sp->cv->kept_bytes();
                 kept_n += sp->cv->kept();
                 cap = std::max(cap, sp->cv->keep_cap());
+                add(*sp->cv);
             }
         } else {
             kept   = cv.kept_bytes();
             kept_n = cv.kept();
             cap    = cv.keep_cap();
+            add(cv);
         }
         return " kv_used=" + num((double) (m.sequences + m.restore_points + kept) / (1u << 20), 3) +
                " kv_cap=" + num(kv_cap_mib(be, opt), 3) + " kv_kept=" + std::to_string(kept_n) +
-               " kv_kept_mb=" + num((double) kept / (1u << 20), 3) + " kv_kept_cap=" + std::to_string(cap);
+               " kv_kept_mb=" + num((double) kept / (1u << 20), 3) + " kv_kept_cap=" + std::to_string(cap) +
+               " kv_kept_tok=" + ktok + " kv_kept_mib=" + kmib;
     }
 
     // STAT's GPU expert-tier keys (PROTOCOL.md 10.3, serve/web/monitor.js TIER_SETS.qwen4moe): hit rate, RAM/file
