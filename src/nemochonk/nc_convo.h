@@ -99,6 +99,9 @@ class convo {
     int32_t seq();
     // The inputs the live sequence holds.
     const std::vector<int32_t> & live() const;
+    // The longest prefix of ids the live sequence or a kept conversation goes on from (--parallel's slot choice:
+    // a conversation parked in a slot's kept list is found by its next request, and prepare then takes it back).
+    int64_t reach_of(const std::vector<int32_t> & ids) const;
 
     // Before ids are read: brings the live sequence to the longest usable prefix of ids shorter than them (taking a
     // kept conversation back, setting the live one aside), takes the len - 1 point when the live state ends right

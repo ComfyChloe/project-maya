@@ -103,6 +103,11 @@ struct serve_options {
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
     int64_t              prefill_chunk  = 4096;   // prompt inputs per step: one PP line each, STOP looked at between
+    bool                 prefill_when_idle = false;  // smart scheduler (off by default): a prompt's chunk waits while
+                                                     // any conversation decodes (one chunk would hold each decoder to
+                                                     // one token for the chunk's whole time)
+    int64_t              prefill_when_idle_min = 512;  // only a chunk at least this long waits: a small fresh read
+                                                     // (an agentic turn re-reading a few hundred tokens) goes at once
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the

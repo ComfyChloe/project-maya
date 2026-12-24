@@ -2257,17 +2257,15 @@ struct serve_session::impl {
     // conversation whose state it overwrites.
     mslot * slot_for(const std::vector<int32_t> & ids, int32_t pin = -1) {
         mslot * best     = nullptr;
-        size_t  best_pre = 0;
+        int64_t best_pre = -1;
         for (size_t i = 0; i < slots.size(); ++i) {
             mslot & s = *slots[i];
             if (s.rid >= 0 || (pin >= 0 && (size_t) pin != i)) {
                 continue;
             }
-            const std::vector<int32_t> & live = s.cv->live();
-            size_t                       pre  = 0;
-            while (pre < live.size() && pre < ids.size() && live[pre] == ids[pre]) {
-                ++pre;
-            }
+            // the live state or a kept conversation set aside in this slot: a parked conversation is found here, and
+            // prepare() takes it back (a kept one that goes on further than the live one wins)
+            const int64_t pre = s.cv->reach_of(ids);
             if (best == nullptr || pre > best_pre || (pre == best_pre && s.used < best->used)) {
                 best     = &s;
                 best_pre = pre;
@@ -2688,15 +2686,31 @@ struct serve_session::impl {
 
     // One prompt chunk per reader, one batch of plain pending tokens, then one decode turn per active slot.
     void multi_round() {
+        // Smart scheduler (--prefill-when-idle, off by default): while any conversation is decoding, a prompt whose
+        // next chunk is at least prefill_when_idle_min tokens waits.  One such chunk (up to prefill_chunk tokens)
+        // holds every decoding slot to one token per round for the whole chunk's time (about 0.3 tok/s at 8192
+        // tokens).  On: the decoders keep their speed and the prompt reads the GPU to itself once none is decoding;
+        // a small fresh read (an agentic turn re-reading a few hundred tokens) goes at once: it costs the decoders
+        // only a few milliseconds.  Off: exactly as before.
+        bool decoding = false;
+        if (opt.prefill_when_idle) {
+            for (auto & sp : slots) {
+                const mslot & s = *sp;
+                if (s.rid >= 0 && s.ph == mslot::ph::decode) { decoding = true; break; }
+            }
+        }
         bool any_prompt = false;
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
-                run_step(s, [&] { prompt_step(s); });
-                if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
-                    any_prompt = true;
-                }
+            if (s.rid < 0 || s.ph != mslot::ph::prompt) { continue; }
+            any_prompt = true;
+            if (decoding) {
+                const int64_t total = (int64_t) s.r.ids.size() - s.reused;
+                const int64_t left  = total - s.off;
+                const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk), std::max<int64_t>(0, left));
+                if (chunk >= opt.prefill_when_idle_min) { continue; }   // wait for the decoders to finish
             }
+            run_step(s, [&] { prompt_step(s); });
         }
         std::vector<step_input> items;
         std::vector<mslot *>    owners;

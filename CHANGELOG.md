@@ -33,6 +33,26 @@ Local build: upstream v1.2.38 plus the branches that are not merged upstream.
   off (the best): the whole KV cache in VRAM; on: the full cache history in pinned RAM with only the newest
   positions in VRAM - for a context VRAM cannot hold. A config without the flag keeps the engine's own `auto`.
 
+### Conversations parked in RAM (`--parallel` slots, Models page)
+- **Models page: Conversations parked in RAM** (`MAYA_Q4_SLOT_KEEP=1` and `MAYA_Q4_SLOT_CAP N`; `maya-nemochonk`:
+  `MAYA_NC_SLOT_KEEP` / `MAYA_NC_SLOT_CAP`; 0, the default, is off): up to N conversations that leave a slot are set
+  aside in RAM with their whole state (the KV sequence and its restore points) and swapped back in when that chat
+  returns, instead of being dropped and read again from token 0. With several agents taking turns on `--parallel`
+  slots a returning chat keeps its prefill; the cost is RAM (about 12 KiB a context token with the Q8 cache, 23 KiB
+  with F16). One number per slot.
+- **The `--parallel` slot choice looks at the parked conversations** (`convo::reach_of`, both engines): a free slot is
+  chosen by the longest prefix of the prompt its state goes on from - its live conversation or one parked in its RAM
+  list, whichever reaches further. Before, only the live sequence counted, so a returning chat picked the
+  least-recently-used slot and left its parked state behind (dropped as the LRU, or ignored); `prepare()` now takes
+  the parked conversation back and sets the live one aside in its place.
+
+### Smart prefill scheduler (`--prefill-when-idle`, experimental, Models page)
+- **`--prefill-when-idle on|off` and `--prefill-when-idle-min N`** (`maya-qwen4moe`, `maya-nemochonk`): while any
+  conversation is decoding, a prompt chunk of at least N tokens (default 512) waits, so the decoders keep their speed
+  and the prompt reads the GPU to itself once none is decoding. A small fresh read (an agentic turn adding a few
+  hundred tokens) goes at once: it holds the decoders up only for its own short read. Off by default (the engine's
+  previous round-robin); the Models page's Smart prefill scheduler switch turns it on for a config.
+
 ## v1.2.38 - 2026-12-23
 
 Mistral 5 Nano gains opt-in asymmetric KVarN KV caches and a rolling FP16 tail, cutting KV-cache memory by up to 56% vs FP16 (17% vs Q8) with bit-identical output across verified configurations. This release also brings per-request thinking budgets, hardened DSML tool-call handling, Qwen4 dashboard concurrency and vision controls, multi-card Intel Arc setup for GLM-5.3-Flash, and stability, validation, and opt-in kernel improvements for DeepSeek-V4.1.

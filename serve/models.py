@@ -73,14 +73,15 @@ CONTEXT_TESTED_DEFAULT = 262144
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+                 "prefill_when_idle", "prefill_when_idle_min", "slot_keep")
 QWEN4MOE_OFF = {"images": False}
 QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
-                  "kv_streaming", "kv_resident")
+                  "kv_streaming", "kv_resident", "prefill_when_idle", "prefill_when_idle_min", "slot_keep")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 # Muse Glimmer 1.5 30B (maya-glimmer): its GGUF read in place with --model; pictures through llama.cpp's mtmd tower
@@ -792,13 +793,17 @@ def _choices(cfg: dict) -> dict:
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
-                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
+                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else []),
+                "prefill_when_idle": True,   # (the Models page's smart prefill scheduler switch)
+                "slot_keep": True}            # (conversations parked in RAM: MAYA_Q4_SLOT_KEEP / _SLOT_CAP)
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
                 "images": nemochonk_has_mmproj(cfg),
                 "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else []),
-                "kv_streaming": True}   # (the Models page's KV streaming switch: --kv-streaming on|off)
+                "kv_streaming": True,   # (the Models page's KV streaming switch: --kv-streaming on|off)
+                "prefill_when_idle": True,
+                "slot_keep": True}       # (conversations parked in RAM: MAYA_NC_SLOT_KEEP / _SLOT_CAP)
     if family(cfg) == "glimmer":                     # (DFlash2 drafter: when the config's args carry --draft)
         return {"draft": ["auto", "off"] if flag(cfg.get("args") or [], "--draft") else ["off"],
                 "images": glimmer_has_mmproj(cfg), "kv": list(GLIMMER_KV)}
@@ -877,6 +882,9 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
+                   prefill_when_idle_min=_int(flag(args, "--prefill-when-idle-min"), 512),
+                   slot_keep=_slot_keep_of(env, ("Q4",)),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
@@ -886,6 +894,9 @@ def settings_of(cfg: dict) -> dict:
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    kv_streaming=str(flag(args, "--kv-streaming") or "").lower() == "on",
                    kv_resident=_int(flag(args, "--kv-resident")),
+                   prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
+                   prefill_when_idle_min=_int(flag(args, "--prefill-when-idle-min"), 512),
+                   slot_keep=_slot_keep_of(env, ("NC", "Q4")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "glimmer":                       # (maya-glimmer's own defaults where the config names none)
@@ -996,6 +1007,24 @@ def _dec(s: dict, key: str, lo: float, hi: float, what: str):
     if not lo <= v <= hi:
         raise ValueError(f"{what}: from {lo:g} to {hi:g}")
     return v
+
+
+def _slot_keep_of(env: dict, prefixes) -> int:
+    """Conversations parked in RAM (the --parallel slots' keep: MAYA_<P>_SLOT_KEEP=1 and MAYA_<P>_SLOT_CAP N):
+    0 = off, else the cap (the default 4 when the cap is not given)."""
+    def get(n):
+        for p in prefixes:
+            for k in (f"MAYA_{p}_{n}", f"STRATA_{p}_{n}"):
+                if k in env:
+                    return str(env[k]).strip().lower()
+        return None
+    if get("SLOT_KEEP") in ("1", "on", "true", "yes"):
+        cap = get("SLOT_CAP")
+        try:
+            return max(0, min(64, int(cap))) if cap not in (None, "") else 4
+        except ValueError:
+            return 4
+    return 0
 
 
 def _reserve_gb_out(v):
@@ -1180,6 +1209,31 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+        if "prefill_when_idle" in settings:
+            # (--prefill-when-idle: a prompt chunk of at least --prefill-when-idle-min tokens waits while a slot
+            #  decodes; a smaller fresh read - an agentic turn's few hundred tokens - goes at once)
+            if bool(settings.get("prefill_when_idle")):
+                args = set_flag(args, "--prefill-when-idle", "on")
+                pw = _num(s, "prefill_when_idle_min", 1, 65536, "Defer prefills of at least")
+                args = set_flag(args, "--prefill-when-idle-min", pw) if pw is not None else drop_flag(args, "--prefill-when-idle-min")
+            else:
+                args = drop_flag(args, "--prefill-when-idle")
+                args = drop_flag(args, "--prefill-when-idle-min")
+        if "slot_keep" in settings:
+            # (conversations parked in RAM: MAYA_Q4_SLOT_KEEP=1 + MAYA_Q4_SLOT_CAP N; 0 = off, the env keys go)
+            n = _num(s, "slot_keep", 0, 64, "Conversations parked in RAM")
+            n = 0 if n is None else int(n)
+            env2 = dict(out.get("env") or {})
+            for name in ("MAYA_Q4_SLOT_KEEP", "MAYA_Q4_SLOT_CAP"):
+                for k in maya_names.both_names(name):
+                    env2.pop(k, None)
+            if n > 0:
+                env2["MAYA_Q4_SLOT_KEEP"] = "1"
+                env2["MAYA_Q4_SLOT_CAP"] = str(n)
+            if env2:
+                out["env"] = env2
+            else:
+                out.pop("env", None)
     elif fam == "nemochonk":
         args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
@@ -1240,6 +1294,32 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+        if "prefill_when_idle" in settings:
+            # (--prefill-when-idle: a prompt chunk of at least --prefill-when-idle-min tokens waits while a slot
+            #  decodes; a smaller fresh read - an agentic turn's few hundred tokens - goes at once)
+            if bool(settings.get("prefill_when_idle")):
+                args = set_flag(args, "--prefill-when-idle", "on")
+                pw = _num(s, "prefill_when_idle_min", 1, 65536, "Defer prefills of at least")
+                args = set_flag(args, "--prefill-when-idle-min", pw) if pw is not None else drop_flag(args, "--prefill-when-idle-min")
+            else:
+                args = drop_flag(args, "--prefill-when-idle")
+                args = drop_flag(args, "--prefill-when-idle-min")
+        if "slot_keep" in settings:
+            # (conversations parked in RAM: MAYA_NC_SLOT_KEEP=1 + MAYA_NC_SLOT_CAP N; 0 = off, the env keys go;
+            #  the Q4 names are the engine's aliases, so they go too: a config written with them turns off cleanly)
+            n = _num(s, "slot_keep", 0, 64, "Conversations parked in RAM")
+            n = 0 if n is None else int(n)
+            env2 = dict(out.get("env") or {})
+            for name in ("MAYA_NC_SLOT_KEEP", "MAYA_NC_SLOT_CAP", "MAYA_Q4_SLOT_KEEP", "MAYA_Q4_SLOT_CAP"):
+                for k in maya_names.both_names(name):
+                    env2.pop(k, None)
+            if n > 0:
+                env2["MAYA_NC_SLOT_KEEP"] = "1"
+                env2["MAYA_NC_SLOT_CAP"] = str(n)
+            if env2:
+                out["env"] = env2
+            else:
+                out.pop("env", None)
     elif fam == "glimmer":
         # (maya-glimmer: --max-context above; the GPUs through the config's gpu list and an equal --tensor-split; the
         #  cache F16 or Q8; DFlash2 drafting auto/off where the config has a --draft; prompt chunk and CPU threads)

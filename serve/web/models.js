@@ -199,7 +199,7 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads", "slot_keep"];
 const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
@@ -734,7 +734,17 @@ function qwen4moeFields(m, d, s, ch, gpus) {
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
+      html`<${Row} label="Smart prefill scheduler (experimental)" flag="--prefill-when-idle" changed=${ch("prefill_when_idle", "prefill_when_idle_min")}
+        hint=${d.prefill_when_idle ? "While any conversation is decoding, a prompt chunk of at least the size below waits: the decoders keep their speed, then the prompt reads the GPU to itself. Smaller fresh reads (an agentic turn adding a few hundred tokens) go at once." : "Off: a prompt chunk runs between decode steps as before (decoding slots get one token per chunk while a prompt reads). On: a big prompt chunk waits until no conversation is decoding."}
+        below=${d.prefill_when_idle ? html`<div class="mdl-sub"><span>Defer prefills of at least (--prefill-when-idle-min)</span>
+          <${Num} label="Defer prefills of at least" value=${d.prefill_when_idle_min} ph="512" unit="tokens" on=${(v) => setDraft({prefill_when_idle_min: v})}/></div>` : null}
+        warn=${whole(d.prefill_when_idle_min) ? null : "A whole number of tokens, or empty for 512."}>
+        <${Switch} label="Smart prefill scheduler" on=${d.prefill_when_idle} onChange=${(v) => setDraft({prefill_when_idle: v})}/><//>`,
+      html`<${Row} label="Conversations parked in RAM" flag="MAYA_Q4_SLOT_KEEP" changed=${ch("slot_keep")}
+        hint=${d.slot_keep > 0 ? `Up to ${d.slot_keep} conversation${+d.slot_keep === 1 ? "" : "s"} that leaves its slot is parked in RAM (its whole state) and swapped back in when that chat returns: no re-read; costs RAM.` : "Off: a conversation that leaves its slot is dropped and its next request reads the prompt again. A number (0 to 64): park up to that many conversations per slot in RAM."}
+        warn=${whole(d.slot_keep) ? null : "A whole number from 0 to 64."}>
+        <${Num} label="Conversations parked in RAM" value=${d.slot_keep} ph="0" unit="kept" on=${(v) => setDraft({slot_keep: v})}/><//>`]},
   ];
 }
 
@@ -801,7 +811,17 @@ function nemochonkFields(m, d, s, ch, gpus) {
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
+      html`<${Row} label="Smart prefill scheduler (experimental)" flag="--prefill-when-idle" changed=${ch("prefill_when_idle", "prefill_when_idle_min")}
+        hint=${d.prefill_when_idle ? "While any conversation is decoding, a prompt chunk of at least the size below waits: the decoders keep their speed, then the prompt reads the GPU to itself. Smaller fresh reads (an agentic turn adding a few hundred tokens) go at once." : "Off: a prompt chunk runs between decode steps as before (decoding slots get one token per chunk while a prompt reads). On: a big prompt chunk waits until no conversation is decoding."}
+        below=${d.prefill_when_idle ? html`<div class="mdl-sub"><span>Defer prefills of at least (--prefill-when-idle-min)</span>
+          <${Num} label="Defer prefills of at least" value=${d.prefill_when_idle_min} ph="512" unit="tokens" on=${(v) => setDraft({prefill_when_idle_min: v})}/></div>` : null}
+        warn=${whole(d.prefill_when_idle_min) ? null : "A whole number of tokens, or empty for 512."}>
+        <${Switch} label="Smart prefill scheduler" on=${d.prefill_when_idle} onChange=${(v) => setDraft({prefill_when_idle: v})}/><//>`,
+      html`<${Row} label="Conversations parked in RAM" flag="MAYA_NC_SLOT_KEEP" changed=${ch("slot_keep")}
+        hint=${d.slot_keep > 0 ? `Up to ${d.slot_keep} conversation${+d.slot_keep === 1 ? "" : "s"} that leaves its slot is parked in RAM (its whole state) and swapped back in when that chat returns: no re-read; costs RAM.` : "Off: a conversation that leaves its slot is dropped and its next request reads the prompt again. A number (0 to 64): park up to that many conversations per slot in RAM."}
+        warn=${whole(d.slot_keep) ? null : "A whole number from 0 to 64."}>
+        <${Num} label="Conversations parked in RAM" value=${d.slot_keep} ph="0" unit="kept" on=${(v) => setDraft({slot_keep: v})}/><//>`]},
   ];
 }
 

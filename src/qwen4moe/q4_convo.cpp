@@ -352,6 +352,18 @@ struct convo::impl {
         return v;
     }
 
+    // The longest prefix of ids the live sequence or a kept conversation goes on from (the --parallel slot choice).
+    int64_t reach_of(const std::vector<int32_t> & ids) const {
+        int64_t at   = -1;
+        int64_t best = reach(live, live_positions(), ids, &at);
+        for (const kept_conv & c : kept) {
+            int64_t       a = -1;
+            const int64_t r = reach(c.hist, kept_positions(c), ids, &a);
+            if (r > best) { best = r; }
+        }
+        return best;
+    }
+
     // --- conversations set aside -------------------------------------------------------------------------------
     void kept_erase(size_t i) {
         kept_b -= std::min(kept_b, kept[i].bytes());
@@ -955,6 +967,10 @@ convo::~convo() {
 
 const std::vector<int32_t> & convo::live() const {
     return p_->live;
+}
+
+int64_t convo::reach_of(const std::vector<int32_t> & ids) const {
+    return p_->reach_of(ids);
 }
 
 int32_t convo::seq() {

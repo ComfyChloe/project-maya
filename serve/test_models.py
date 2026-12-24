@@ -2034,6 +2034,88 @@ class Ablate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Positions kept in VRAM"):
             M.apply(cfg, {"kv_streaming": True, "kv_resident": 10})
 
+    def test_smart_prefill_scheduler_setting(self):
+        """--prefill-when-idle on|off and --prefill-when-idle-min N: the Models page's smart prefill scheduler (a
+        prompt chunk of at least N tokens waits while a conversation decodes; smaller fresh reads go at once)."""
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "nc.gguf"), "--max-context", "262144",
+                     "--kv", "f16", "--gpus", "0,1", "--parallel", "3"],
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-s", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertTrue(M.choices(cfg)["prefill_when_idle"])
+        s = M.settings_of(cfg)
+        self.assertEqual((s["prefill_when_idle"], s["prefill_when_idle_min"]), (False, 512))
+        on = M.apply(cfg, {"prefill_when_idle": True, "prefill_when_idle_min": 1024})
+        self.assertEqual(M.flag(on["args"], "--prefill-when-idle"), "on")
+        self.assertEqual(M.flag(on["args"], "--prefill-when-idle-min"), "1024")
+        self.assertEqual((M.settings_of(on)["prefill_when_idle"], M.settings_of(on)["prefill_when_idle_min"]),
+                         (True, 1024))
+        self.assertEqual(M.apply(on, M.settings_of(on))["args"], on["args"])       # (the page's round trip)
+        auto = M.apply(cfg, {"prefill_when_idle": True, "prefill_when_idle_min": ""})  # (empty: the engine's 512)
+        self.assertEqual(M.flag(auto["args"], "--prefill-when-idle"), "on")
+        self.assertIsNone(M.flag(auto["args"], "--prefill-when-idle-min"))
+        off = M.apply(on, {"prefill_when_idle": False})
+        self.assertNotIn("--prefill-when-idle", off["args"])
+        self.assertNotIn("--prefill-when-idle-min", off["args"])
+        with self.assertRaisesRegex(ValueError, "Defer prefills of at least"):
+            M.apply(cfg, {"prefill_when_idle": True, "prefill_when_idle_min": 0})
+
+    def test_slot_keep_setting(self):
+        """Conversations parked in RAM (MAYA_Q4_SLOT_KEEP / _SLOT_CAP, MAYA_NC_SLOT_KEEP / _SLOT_CAP): the Models
+        page's number of conversations a slot keeps set aside in RAM - 0 is off and drops the env keys, other env
+        keys stay, and the page's round trip holds."""
+        q4 = {
+            "exe": str(self.d / "maya-qwen4moe"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "q4.gguf"), "--max-context", "131072",
+                     "--kv", "q8", "--gpus", "0,1", "--parallel", "3"],
+            "installer": {"family": "qwen4moe", "quant": "UD-Q4_K_XL", "qwen4moe_quant": "ud-q4_k_xl"},
+        }
+        nc = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "nc.gguf"), "--max-context", "262144",
+                     "--kv", "f16", "--gpus", "0,1", "--parallel", "3"],
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-s", "mtp": "builtin", "drafting": "auto"},
+        }
+        for cfg, pfx in ((q4, "MAYA_Q4"), (nc, "MAYA_NC")):
+            self.assertTrue(M.choices(cfg)["slot_keep"])
+            self.assertEqual(M.settings_of(cfg)["slot_keep"], 0)
+            on = M.apply(cfg, {"slot_keep": 5})
+            self.assertEqual(M.settings_of(on)["slot_keep"], 5)
+            self.assertEqual(on["env"][pfx + "_SLOT_KEEP"], "1")
+            self.assertEqual(on["env"][pfx + "_SLOT_CAP"], "5")
+            self.assertEqual(M.apply(on, M.settings_of(on))["env"], on["env"])      # (the page's round trip)
+            off = M.apply(on, {"slot_keep": 0})
+            self.assertNotIn("env", off)
+            self.assertEqual(M.settings_of(off)["slot_keep"], 0)
+            self.assertEqual(M.apply(on, {"slot_keep": ""}).get("env"),
+                             M.apply(on, {"slot_keep": 0}).get("env"))
+            keep = dict(cfg, env={pfx + "_SLOT_MIN": "2048", "MY_VAR": "1"})  # (other env keys stay)
+            on2 = M.apply(keep, {"slot_keep": 4})
+            self.assertEqual(on2["env"], {pfx + "_SLOT_MIN": "2048", "MY_VAR": "1",
+                                           pfx + "_SLOT_KEEP": "1", pfx + "_SLOT_CAP": "4"})
+            self.assertEqual(M.settings_of(on2)["slot_keep"], 4)
+            off2 = M.apply(on2, {"slot_keep": 0})
+            self.assertEqual(off2["env"], {pfx + "_SLOT_MIN": "2048", "MY_VAR": "1"})
+            with self.assertRaisesRegex(ValueError, "Conversations parked in RAM"):
+                M.apply(cfg, {"slot_keep": 65})
+            with self.assertRaisesRegex(ValueError, "Conversations parked in RAM"):
+                M.apply(cfg, {"slot_keep": "lots"})
+        # (nemochonk reads the Q4 names as aliases: a config written before the NC names keeps its kept ones)
+        legacy = dict(nc, env={"MAYA_Q4_SLOT_KEEP": "1", "MAYA_Q4_SLOT_CAP": "7"})
+        self.assertEqual(M.settings_of(legacy)["slot_keep"], 7)
+        self.assertEqual(M.apply(legacy, {"slot_keep": 3})["env"],
+                         {"MAYA_NC_SLOT_KEEP": "1", "MAYA_NC_SLOT_CAP": "3"})
+        # (KEEP=1 without a cap: the engine's 4)
+        self.assertEqual(M.settings_of(dict(q4, env={"MAYA_Q4_SLOT_KEEP": "1"}))["slot_keep"], 4)
+        self.assertEqual(M.settings_of(dict(q4, env={"MAYA_Q4_SLOT_KEEP": "0", "MAYA_Q4_SLOT_CAP": "5"}))["slot_keep"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

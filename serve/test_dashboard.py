@@ -1614,7 +1614,8 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Speed"])
         self.assertEqual([r[0] for _, rs in got["cpu"] for r in rs if r[0] not in ("slider", "options")],
                          ["Context size", "Fit", "Drafting", "Images", "Answers at once", "GPUs", "VRAM kept free",
-                          "KV cache", "Prompt chunk", "CPU threads"])
+                          "KV cache", "Prompt chunk", "CPU threads", "Smart prefill scheduler (experimental)",
+                          "Conversations parked in RAM"])
         model, mem, speed = rows["Model"], rows["GPUs and memory"], rows["Speed"]
         self.assertEqual(model["slider"][1], "≈ 5.8 GB of RAM for the context, computed on the CPU · 4.3 GB more than now.")
         self.assertEqual(model["Context size"][2], "Beyond 32K is untested on this engine.")
@@ -1648,17 +1649,22 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk",
+                                 "--prefill-when-idle", "--cpu-threads", "MAYA_Q4_SLOT_KEEP"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
-            self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
+            if f.startswith("--"):
+                self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
+            else:
+                self.assertIn(f, usage)                       # (an env setting: its name in the usage text)
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (--gpus: the GPUs row)
         for word in ("--vision", "--tp", "--ple", "--mtp", "Tensor"):
             self.assertNotIn(word, body)
         from serve import models as M
-        sent = {"context", "images", "draft", "gpus", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "images", "draft", "gpus", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+                "prefill_when_idle", "prefill_when_idle_min", "slot_keep"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
         self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
         self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
