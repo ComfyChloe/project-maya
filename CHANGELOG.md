@@ -8,6 +8,30 @@ only what changed and starts; the model is not downloaded again.
 
 Local build: upstream v1.2.38 plus the branches that are not merged upstream.
 
+### Uncensored IQ3 packs: IQ3_S token_embd + Q5_K head support
+- **CUDA backend: token embedding types IQ3_S and IQ4_XS, and dense Q5_K matrices.** The Heretic `IQ3_XXS` pack
+  quantises `token_embd.weight` as IQ3_S and `output.weight` as Q5_K; both were rejected (every request errored with
+  `cuda backend: token_embd type is not supported`, then `unsupported matrix weight type q5_K`). Added
+  `embed_iq3_s` / `embed_iq4_xs` token-embedding kernels and their `embed_tokens_*` table variants, wired them into
+  every `token_embd_` dispatch site, and added Q5_K to the IQ/K dense/head kernel family (`IqTraits`, `iq_decode8`,
+  `NC_IQ_DISPATCH`, `iq_gpu_is_iq_or_k`). Files: `src/nemochonk/gpu/nc_iq_gpu.{cu,h}`, `nc_gpu_backend.cu`. Verified
+  on `NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS` at the Maya-S settings (262144 ctx, kv q8, parallel 3): coherent
+  answers, ~78 tok/s decode. `maya-nemochonk-heretic-iq3.json` uses the Preview BF16 mmproj because the Heretic
+  pack's own mmproj is `pixtral` (the engine accepts `nemochonk` / `patch_merge` projectors only).
+
+### Local API access log (`access_log`: keep everything, silent)
+- **Local only, invisible to the endpoint's users** (no response header, no API field, no dashboard route): every
+  `/v1/*` and `/api/chat`/`/api/generate` request gets one JSON line in `api-access.jsonl` beside the run config
+  (`"access_log": true`; `MAYA_ACCESS_LOG` overrides, `0` off): time, peer/forwarded IP, path, HTTP status, a
+  generation's figures (finish, prompt/reused/output tokens, timings), and the hashes/lengths of the kept prompt
+  and answer. **Nothing is deleted**: every unique request body and every response is kept as a readable file
+  (`<timestamp>_<sha256>.json/.txt/.bin`) in `api-access-bodies/` and `api-access-responses/` - code blocks and
+  all. A repeat of the exact same data is logged with `body_new/resp_new: false` and stores no second copy. The
+  optional caps (rotation, trimming, body_max) exist but are off (0). The context rides a thread-local, never the
+  request dict; the line is written in the handler's finish(), with the answer kept too. Tests:
+  `serve/test_access_log.py`. The running server needs its process restarted to load this
+  (`serve/access_log.py`, `serve/server.py`).
+
 ### Reload on crash (`reload_on_crash`, PR #2154)
 - **Settings › Engine recovery** ("Reload the engine after a crash", on by default; `global-settings.json` beside the
   run configs; `MAYA_RELOAD_ON_CRASH=0` in the environment turns it off): after an engine error that leaves the
