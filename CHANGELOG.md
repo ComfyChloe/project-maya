@@ -4,6 +4,32 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.39 - 2026-12-24
+
+Local build: upstream v1.2.38 plus the branches that are not merged upstream.
+
+### Reload on crash (`reload_on_crash`, PR #2154)
+- **Settings › Engine recovery** ("Reload the engine after a crash", on by default; `global-settings.json` beside the
+  run configs; `MAYA_RELOAD_ON_CRASH=0` in the environment turns it off): after an engine error that leaves the
+  engine's own state broken - a sticky CUDA fault (`illegal memory access`, `device-side assert`, `unspecified launch
+  failure`, ...) or leaked sequence slots (`GPU backend: N sequences exist already`) - the next request starts a fresh
+  engine instead of every request failing until Maya is restarted.
+- **`maya-qwen4moe` ends itself (exit 3) after a sticky CUDA fault**, like `maya-ds4`, so the next request starts a
+  fresh engine even with reload on crash off.
+
+### `--reserve-gb` per GPU (PR #2011)
+- One value per GPU (`--reserve-gb 8,0`) on every engine that takes it - `maya-qwen4moe`, `maya-nemochonk`,
+  `maya-hy4`, `maya-ling`, `maya-mm3` - and the Models page's VRAM kept free field (one number for every GPU, or one
+  per GPU in GPU order).
+
+### `maya-glimmer` - Muse Glimmer 1.5 30B (PR #1967)
+- The engine (llama.cpp's muse-glimmer graph): text and pictures through llama.cpp's mtmd tower (`--mmproj`), DFlash2
+  speculative decoding (`--draft FILE`, `--drafting auto|off`), conversation cache slots (`--slots`), the recipient
+  dialect and ATEM tool calls, the Monitor's GPU map / live stats and the Models page's engine settings.
+
+### NemoChonk
+- `nc_rhelper` shared memory on Windows (Local named section via `CreateFileMappingW`; the POSIX path unchanged).
+
 ## v1.2.38 - 2026-12-23
 
 Mistral 5 Nano gains opt-in asymmetric KVarN KV caches and a rolling FP16 tail, cutting KV-cache memory by up to 56% vs FP16 (17% vs Q8) with bit-identical output across verified configurations. This release also brings per-request thinking budgets, hardened DSML tool-call handling, Qwen4 dashboard concurrency and vision controls, multi-card Intel Arc setup for GLM-5.3-Flash, and stability, validation, and opt-in kernel improvements for DeepSeek-V4.1.
