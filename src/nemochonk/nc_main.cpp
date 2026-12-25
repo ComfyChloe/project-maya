@@ -94,8 +94,6 @@ const char * const USAGE =
     "  --cpu-threads N          CPU threads (default: physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step (default 4096)\n"
     "  --prefill auto|N         the same (auto: 4096)\n"
-    "  --prefill-when-idle on|off  smart scheduler: a waiting prompt reads only while no conversation decodes (default off)\n"
-    "  --prefill-when-idle-min N   only a prompt chunk of at least N tokens waits (default 512; smaller fresh reads go now)\n"
     "  --parallel N             conversations at once (default 1)\n"
     "  --prompt-cache N         restore points kept (default 8)\n"
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
@@ -136,8 +134,6 @@ struct args {
     std::string prefill = "512";
     int64_t     prefill_chunk = 4096;
     bool        prefill_chunk_given = false;
-    bool        prefill_when_idle = false;
-    int64_t     prefill_when_idle_min = 512;
     int         cpu_threads = 0;
     int         parallel = 1;
     int         prompt_cache = -1;
@@ -310,14 +306,6 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) { return "--prefill needs auto or a number"; }
             a.prefill_chunk = v == "auto" ? 4096 : n;
             a.prefill_chunk_given = (v != "auto");
-        } else if (f == "--prefill-when-idle") {
-            if (!value(v) || (v != "on" && v != "off" && v != "1" && v != "0")) {
-                return "--prefill-when-idle needs on or off";
-            }
-            a.prefill_when_idle = (v == "on" || v == "1");
-        } else if (f == "--prefill-when-idle-min") {
-            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) { return "--prefill-when-idle-min needs a number from 1 up"; }
-            a.prefill_when_idle_min = n;
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) { return "--parallel needs a number from 1 up"; }
             a.parallel = (int) n;
@@ -1308,7 +1296,6 @@ int run(int argc, char ** argv) {
     nc::serve_options so;
     so.arch = hp.arch;
     so.kv = a.kv.identity();
-    so.kv_resident = a.kv_resident;   // (KV streaming: INFO kv_resident, the Monitor's VRAM window)
     so.mtp = bi.mtp;
     so.draft.mtp = bi.mtp;
     so.draft.lookup = want_lookup && (env_i64("MAYA_NC_LOOKUP", 0, 1, 1) != 0);
@@ -1325,8 +1312,6 @@ int run(int argc, char ** argv) {
     so.spec = nc::draft_choice_name(so.draft.mtp, so.draft.lookup);
     so.n_ctx = ctx;
     so.prefill_chunk = a.prefill_chunk;
-    so.prefill_when_idle = a.prefill_when_idle;
-    so.prefill_when_idle_min = a.prefill_when_idle_min;
     so.end_ids = ends;
     so.snapshots_max = snaps;
     so.snapshot_bytes = (uint64_t) mib_val << 20;
