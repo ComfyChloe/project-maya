@@ -263,8 +263,6 @@ struct args {
     int                  cpu_threads = 0;  // 0: the physical cores
     int64_t              prefill_chunk = 512;
     int                  parallel      = 1;
-    bool                 prefill_when_idle = false;
-    int64_t              prefill_when_idle_min = 512;
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
     std::string          cal_file;
@@ -378,8 +376,6 @@ const char * const USAGE =
     "  --cpu-threads N          CPU threads (default: the physical cores)\n"
     "  --prefill-chunk N        prompt tokens per step: one PP line each, STOP looked at between (default 512)\n"
     "  --prefill auto|N         the same (GLM's name; auto: 512)\n"
-    "  --prefill-when-idle on|off  smart scheduler: a waiting prompt reads only while no conversation decodes (default off)\n"
-    "  --prefill-when-idle-min N   only a prompt chunk of at least N tokens waits (default 512; smaller fresh reads go now)\n"
     "  --eos ID,...             the end ids (default: llama.cpp's end-of-generation set for the GGUF's vocabulary:\n"
     "                           its eos / eot / eom, the FIM pad / repo / file-separator tokens, <|im_end|>, ...)\n"
     "  --backend cpu|cuda|hip|sycl|metal  the compute backend (default cpu)\n"
@@ -613,16 +609,6 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 a.prefill_chunk       = n;
                 a.prefill_chunk_given = true;
             }
-        } else if (f == "--prefill-when-idle") {
-            if (!value(v) || (v != "on" && v != "off" && v != "1" && v != "0")) {
-                return "--prefill-when-idle needs on or off";
-            }
-            a.prefill_when_idle = (v == "on" || v == "1");
-        } else if (f == "--prefill-when-idle-min") {
-            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) {
-                return "--prefill-when-idle-min needs a number from 1 up";
-            }
-            a.prefill_when_idle_min = n;
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) {
                 return "--parallel needs a number from 1 up";
@@ -843,24 +829,25 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a value";
             }
             if (f == "--reserve-gb") {
-                std::vector<double> vals;
-                size_t              at = 0;
-                while (true) {
-                    const size_t      comma = v.find(',', at);
-                    const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-                    char *            end   = nullptr;
-                    const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
-                    if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0) {
+                std::vector<double> per_card;
+                const char *        cur = v.c_str();
+                for (;;) {
+                    char *       after = nullptr;
+                    const double val   = std::strtod(cur, &after);
+                    if (after == cur || !(val >= 0.0) || val > 1024.0) {
                         return "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)";
                     }
-                    vals.push_back(g);
-                    if (comma == std::string::npos) {
+                    per_card.push_back(val);
+                    if (*after == '\0') {
                         break;
                     }
-                    at = comma + 1;
+                    if (*after != ',') {
+                        return "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)";
+                    }
+                    cur = after + 1;
                 }
-                a.vram_gb      = vals.size() == 1 ? vals[0] : 0.0;   // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
-                a.vram_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+                a.vram_gb      = per_card.size() == 1 ? per_card[0] : 0.0;   // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
+                a.vram_gb_each = per_card.size() > 1 ? std::move(per_card) : std::vector<double>{};
             }
             if (f == "--gpus") {
                 std::vector<int> ids;
@@ -2012,7 +1999,6 @@ int run(int argc, char ** argv) {
     q4::serve_options so;
     so.arch           = hp.arch;
     so.kv             = a.kv;
-    so.kv_resident    = a.kv_resident;   // (KV streaming: INFO kv_resident, the Monitor's VRAM window)
     so.spec           = dc.name();
     so.mtp            = dc.mtp && bi.mtp;
     so.draft.mtp      = so.mtp;
@@ -2021,8 +2007,6 @@ int run(int argc, char ** argv) {
     so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
     so.prefill_chunk  = (a.prefill_chunk_given || bi.name == "cpu") ? a.prefill_chunk : 4096;
-    so.prefill_when_idle = a.prefill_when_idle;
-    so.prefill_when_idle_min = a.prefill_when_idle_min;
     so.end_ids        = ends;
     so.snapshots_max  = snaps;
     so.snapshot_bytes = (uint64_t) mib << 20;

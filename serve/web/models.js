@@ -199,7 +199,7 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads", "slot_keep"];
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
 const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
@@ -282,8 +282,8 @@ const decimal = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)\s*$/.test
 // (a decimal, or one per GPU in order: --reserve-gb 8,0 on every engine that has it)
 const reserveList = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)(\s*,\s*(\d+\.?\d*|\.\d+)){0,15}\s*$/.test(String(v));
 
-function Row({label, flag, hint, changed, children, below, warn, off}) {
-  return html`<div class=${`mdl-field${off ? " mdl-field--off" : ""}`}>
+function Row({label, flag, hint, changed, children, below, warn}) {
+  return html`<div class="mdl-field">
     <div class="mdl-field__top">
       <span class="mdl-field__text"><span class="mdl-field__name"><span>${label}</span>${flag ? html`<code>${flag}</code>` : null}
         ${changed ? html`<i class="mdl-dot" role="img" aria-label="changed" title="Changed, not saved yet"></i>` : null}</span>
@@ -344,11 +344,11 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
 // earlier, so it can be switched off) - no switch otherwise
 function withAblate(tabs, m, d) {
   const c = (m.choices && m.choices.ablate) || {available: false, why: "this Maya has no refusal ablation"};
-  const off = !c.available && !d.ablate;
-  const row = html`<${Row} label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)} off=${off}
+  if (!c.available && !d.ablate && !(m.settings && m.settings.ablate)) return tabs;
+  const row = html`<${Row} label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)}
     hint=${c.available ? "The default for chats and apps that do not choose: projects the model's refusal direction out of its answers. Takes effect at once, no restart."
-      : `Not available for this model: ${c.why}.`}>
-    <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${off}
+      : `Not available: ${c.why}.`}>
+    <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${!c.available && !d.ablate}
       onChange=${(v) => setDraft({ablate: v})}/><//>`;
   return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
 }
@@ -392,7 +392,6 @@ function fieldsOf(m, d) {
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
   if (m.family === "nemochonk") return nemochonkFields(m, d, s, ch, gpus);
-  if (m.family === "glimmer") return glimmerFields(m, d, s, ch, gpus);
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -419,14 +418,14 @@ function fieldsOf(m, d) {
         html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
           hint="Auto takes the largest chunk the expert pool can lend, up to 8,192 tokens."
           below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
-        html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")} off=${m.choices.kv_streaming === false}
-          hint=${m.choices.kv_streaming === false ? "Not available for this model: the whole KV cache stays in VRAM."
-            : kvk ? `The attention cache's latent rows live in RAM, ${fmt((kvb - kvk) / 1024)} KB a token, with a window of them in VRAM; the indexer's keys stay in VRAM. Without a window the engine streams only when the whole cache does not fit. Off: all of it in VRAM.`
+        m.choices.kv_streaming === false ? null :      // (GLM-5.3 (744B) with its gate closed: glm_dsa_product)
+        html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
+          hint=${kvk ? `The attention cache's latent rows live in RAM, ${fmt((kvb - kvk) / 1024)} KB a token, with a window of them in VRAM; the indexer's keys stay in VRAM. Without a window the engine streams only when the whole cache does not fit. Off: all of it in VRAM.`
             : "The attention cache lives in RAM, 12 KB a token, with a window of it in VRAM. Off: all of it in VRAM."}
-          below=${d.kv_streaming && m.choices.kv_streaming !== false ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
+          below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
             <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="32768" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
           warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 32,768."}>
-          <${Switch} label="KV streaming" on=${d.kv_streaming} disabled=${m.choices.kv_streaming === false} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
+          <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
     ];
   }
   const dspark = m.choices.draft.includes("dspark");
@@ -700,12 +699,7 @@ function qwen4moeFields(m, d, s, ch, gpus) {
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch,
-        cpu ? {host: kb.cpu}
-        : d.kv_streaming ? (Number(d.kv_resident) ? {win: Number(d.kv_resident), whole: true, ram: kb[kv]} : {})
-        : {vram: kb[kv]},
-        cpu ? [] : ["kv", "parallel", "draft", "kv_streaming", "kv_resident"],
-        null, d.kv_streaming ? "KV streaming: the full cache history stays in pinned RAM, only the newest positions in VRAM." : null),
+      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
       html`<${Row} label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
@@ -730,15 +724,7 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         hint=${s.kv === "custom" ? "Choosing Q8 or F16 replaces the custom cache options in this configuration."
           : cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
           : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`,
-      m.choices.kv_streaming === false ? null :
-      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
-        hint=${d.kv_streaming ? `The full attention cache history lives in pinned RAM (about ${fmt(kb[kv])} KB a context token) with only the newest positions of each layer in VRAM: each token past that window reads the rest over the bus.`
-          : "Off: the whole attention cache in VRAM. On: the full cache history in pinned RAM, only the newest positions in VRAM - for a context VRAM cannot hold."}>
-        below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
-          <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="4096" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
-        warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 4,096."}>
-        <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
+        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."
@@ -747,17 +733,7 @@ function qwen4moeFields(m, d, s, ch, gpus) {
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
-      html`<${Row} label="Smart prefill scheduler (experimental)" flag="--prefill-when-idle" changed=${ch("prefill_when_idle", "prefill_when_idle_min")}
-        hint=${d.prefill_when_idle ? "While any conversation is decoding, a prompt chunk of at least the size below waits: the decoders keep their speed, then the prompt reads the GPU to itself. Smaller fresh reads (an agentic turn adding a few hundred tokens) go at once." : "Off: a prompt chunk runs between decode steps as before (decoding slots get one token per chunk while a prompt reads). On: a big prompt chunk waits until no conversation is decoding."}
-        below=${d.prefill_when_idle ? html`<div class="mdl-sub"><span>Defer prefills of at least (--prefill-when-idle-min)</span>
-          <${Num} label="Defer prefills of at least" value=${d.prefill_when_idle_min} ph="512" unit="tokens" on=${(v) => setDraft({prefill_when_idle_min: v})}/></div>` : null}
-        warn=${whole(d.prefill_when_idle_min) ? null : "A whole number of tokens, or empty for 512."}>
-        <${Switch} label="Smart prefill scheduler" on=${d.prefill_when_idle} onChange=${(v) => setDraft({prefill_when_idle: v})}/><//>`,
-      html`<${Row} label="Conversations parked in RAM" flag="MAYA_Q4_SLOT_KEEP" changed=${ch("slot_keep")}
-        hint=${d.slot_keep > 0 ? `Up to ${d.slot_keep} conversation${+d.slot_keep === 1 ? "" : "s"} that leaves its slot is parked in RAM (its whole state) and swapped back in when that chat returns: no re-read; costs RAM.` : "Off: a conversation that leaves its slot is dropped and its next request reads the prompt again. A number (0 to 64): park up to that many conversations per slot in RAM."}
-        warn=${whole(d.slot_keep) ? null : "A whole number from 0 to 64."}>
-        <${Num} label="Conversations parked in RAM" value=${d.slot_keep} ph="0" unit="kept" on=${(v) => setDraft({slot_keep: v})}/><//>`]},
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
 }
 
@@ -783,9 +759,7 @@ function nemochonkFields(m, d, s, ch, gpus) {
   const bytes = !cpu && d.kv === "custom" ? 0 : nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: bytes} : d.kv_streaming ? (Number(d.kv_resident) ? {win: Number(d.kv_resident), whole: true, ram: bytes} : {}) : {vram: bytes},
-        ["kv", "parallel", "draft", "kv_streaming", "kv_resident"],
-        null, d.kv_streaming ? "KV streaming: the full cache history stays in pinned RAM, only the newest positions in VRAM." : null),
+      contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
       html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
         hint=${draftHint + (d.draft === "none" ? "" : " The full model checks every proposal.")}>
         <${Seg} label="Drafting" value=${d.draft} options=${options} onChange=${(v) => setDraft({draft: v})}/><//>`,
@@ -804,23 +778,11 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${("One number for every GPU, or one per GPU in GPU order: GPU 0, GPU 1 → 2,4 (2 GB free on GPU 0, 4 GB on GPU 1). For the driver, the desktop, VR or other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU in order (e.g. 2,4), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
-        hint="VRAM on this model's GPU kept for the routed experts, in MiB. Auto takes all that fits. Lower it to move experts onto the helper GPU (in a mixed run, the other card)."
-        below=${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.below; })()}
-        warn=${whole(d.expert_cache) ? null : "A whole number of MiB, or Auto."}>
-        ${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.ctl; })()}<//>`,
       html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
         hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
           : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
           : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
-        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`,
-      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
-        hint=${d.kv_streaming ? "The full cache history is kept in pinned RAM, only the newest positions in VRAM: for a context VRAM cannot hold (slower than all in VRAM)."
-          : "Off: the whole KV cache in VRAM (the best). On: the full history in pinned RAM, the newest positions in VRAM."}
-        below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
-          <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="auto" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
-        warn=${whole(d.kv_resident) ? null : "A whole number, or empty for the engine's own."}>
-        <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
@@ -828,50 +790,6 @@ function nemochonkFields(m, d, s, ch, gpus) {
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
-        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
-        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
-      html`<${Row} label="Smart prefill scheduler (experimental)" flag="--prefill-when-idle" changed=${ch("prefill_when_idle", "prefill_when_idle_min")}
-        hint=${d.prefill_when_idle ? "While any conversation is decoding, a prompt chunk of at least the size below waits: the decoders keep their speed, then the prompt reads the GPU to itself. Smaller fresh reads (an agentic turn adding a few hundred tokens) go at once." : "Off: a prompt chunk runs between decode steps as before (decoding slots get one token per chunk while a prompt reads). On: a big prompt chunk waits until no conversation is decoding."}
-        below=${d.prefill_when_idle ? html`<div class="mdl-sub"><span>Defer prefills of at least (--prefill-when-idle-min)</span>
-          <${Num} label="Defer prefills of at least" value=${d.prefill_when_idle_min} ph="512" unit="tokens" on=${(v) => setDraft({prefill_when_idle_min: v})}/></div>` : null}
-        warn=${whole(d.prefill_when_idle_min) ? null : "A whole number of tokens, or empty for 512."}>
-        <${Switch} label="Smart prefill scheduler" on=${d.prefill_when_idle} onChange=${(v) => setDraft({prefill_when_idle: v})}/><//>`,
-      html`<${Row} label="Conversations parked in RAM" flag="MAYA_NC_SLOT_KEEP" changed=${ch("slot_keep")}
-        hint=${d.slot_keep > 0 ? `Up to ${d.slot_keep} conversation${+d.slot_keep === 1 ? "" : "s"} that leaves its slot is parked in RAM (its whole state) and swapped back in when that chat returns: no re-read; costs RAM.` : "Off: a conversation that leaves its slot is dropped and its next request reads the prompt again. A number (0 to 64): park up to that many conversations per slot in RAM."}
-        warn=${whole(d.slot_keep) ? null : "A whole number from 0 to 64."}>
-        <${Num} label="Conversations parked in RAM" value=${d.slot_keep} ph="0" unit="kept" on=${(v) => setDraft({slot_keep: v})}/><//>`]},
-  ];
-}
-
-// Muse Glimmer 1.5 30B (maya-glimmer): its own settings - context, the DFlash2 drafter (auto/off, when the config's
-// args carry --draft), the KV cache's format, prompt chunk and CPU threads; text only, one answer at a time.
-const GLIMMER_KV_BYTES = { f16: 13312, q8: 6656 };
-function glimmerFields(m, d, s, ch, gpus) {
-  const kb = GLIMMER_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
-  const canDraft = (m.choices.draft || []).includes("auto");
-  return [
-    {label: "Model", rows: [
-      contextRow(m, d, ch, {vram: kb[kv]}, ["kv"]),
-      html`<${Row} label="Drafting" flag="--drafting" changed=${ch("draft")}
-        hint=${canDraft ? "DFlash2 speculative decoding: the drafter proposes 16-token blocks for the model to check; the same answers, much faster. Off decodes token by token."
-          : "No DFlash2 drafter in this config's arguments (add --draft <file> to its args): plain decoding."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${canDraft ? [{id: "auto", label: "DFlash2"}, {id: "off", label: "Off"}] : [{id: "off", label: "Off"}]} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
-        hint=${m.choices.images ? "Reads pictures in chats through llama.cpp's vision tower (the pack's mmproj, on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
-          : "This config has no vision projector (no --mmproj, and no mmproj-*.gguf beside its model file)."}>
-        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: Muse Glimmer answers one request at a time for now."/>`]},
-    {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="F16 (the default): the sharper cache. Q8 (int8 rows): about half the KV memory at long contexts.">
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
-    {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
-        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
-        hint="The threads that sample and tokenize on the CPU. Empty: the engine's own (8 in the setup)."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
@@ -881,14 +799,15 @@ function glimmerFields(m, d, s, ch, gpus) {
 // context token, on each GPU of a tensor-parallel group: 13 layers keep every position (maya.py's HY4_KV_BYTES)
 // (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
 //  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
-const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
+const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568, HY4_KV_4BIT_BYTES = 6864;
 function hy4Fields(m, d, s, ch, images, gpus) {
   const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
+  const kvSmall = d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from);
+  const kvBytes = d.kv === "nvfp4" || d.kv === "rq4" ? HY4_KV_4BIT_BYTES : kvSmall ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES;
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] ||
-        {vram: d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from) ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES}, ["kv"], null,
+      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] || {vram: kvBytes}, ["kv"], null,
         m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
       html`<${Row} label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
         hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +
@@ -898,7 +817,10 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp || dfly ? [{id: "auto", label: "Auto"}] : []), ...(mtp ? [{id: "mtp", label: "MTP"}] : []), ...(dfly ? [{id: "dfly2", label: "DFly2"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
-      html`<${Row} label="Answers at once" hint="Coming soon: Hy4-Flash answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 8 conversations at once in one engine: each keeps its own context's caches (in VRAM; with KV streaming on, the streamed layers in RAM as for one conversation) and its own answers' state, and each answer is decoded a step at a time in turn. The engine plans for all of them at every start, so a larger N leaves the routed experts less VRAM. Not with --gpu-fetch, --tp above 1, --snap-every, --kv-spill or HY4_KV_GROW."
+        warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="Auto: every layer shared by the largest group of equal GPUs, the fastest GPU holding the head and the drafts; where no group fits, the layers split across the GPUs. Off always splits the layers."
@@ -910,8 +832,8 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}]}
+        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default. NVFP4 / RQ4: 4-bit latent rows (400 bytes a row, opt-in; slightly different wording than F16/Q8).">
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}, {id: "nvfp4", label: "NVFP4"}, {id: "rq4", label: "RQ4"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}

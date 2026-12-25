@@ -11,6 +11,7 @@
 #include "nc_quant.h"
 #include "nc_sampler.h"
 #include "nc_serve.h"
+#include "nc_startup.h"
 #include "nc_steer.h"
 #include "nc_threads.h"
 #include "nc_vision.h"
@@ -20,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -40,6 +42,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -484,6 +488,66 @@ int64_t env_i64_alias(const char * primary, const char * fallback, int64_t lo, i
     return env_i64(fallback, lo, hi, def);
 }
 
+// startup: the model file's pages mapped in by several threads while CUDA starts, before the weight
+// upload reads them. The upload's copies fault the 60 GB mapping in page by page (6.2 s on one thread, measured;
+// 0.85 s on 8, nasowaffle, warm page cache), so it starts on pages already mapped. Reads only: the bytes the upload
+// copies are the file's, as before. MAYA_NC_PREFAULT=<threads> (opt-in; 0 / unset = off; min(16, cores / 2) is a good value).
+// Joined before the mappings are released (join(), or the destructor on an early return).
+struct map_prefault {
+    using clk_t = std::chrono::steady_clock::time_point;
+    std::vector<std::thread> th;
+    std::atomic<size_t>      next{0};
+    std::atomic<bool>        stop{false};
+    std::vector<std::pair<const uint8_t *, uint64_t>> pieces;
+
+    void start(const nc::model & m) {
+        const unsigned hw  = std::max(1u, std::thread::hardware_concurrency());
+        const int64_t  def = std::min<int64_t>(16, std::max<int64_t>(1, (int64_t) hw / 2));
+        const int64_t  n   = env_i64("MAYA_NC_PREFAULT", 0, 256, 0);   // opt-in
+        (void) def;
+        if (n <= 0) { return; }
+        const uint64_t piece = UINT64_C(64) << 20;
+        auto add = [&](const nc::gguf_model_file * f) {
+            if (!f) { return; }
+            for (size_t i = 0; i < f->mapped_part_count(); ++i) {
+                const uint8_t * d = f->part_data(i);
+                const uint64_t  z = f->part_size(i);
+                for (uint64_t o = 0; d && o < z; o += piece) { pieces.push_back({d + o, std::min(piece, z - o)}); }
+            }
+        };
+        add(&m.file());
+        add(m.mtp_file());
+        if (pieces.empty()) { return; }
+        const clk_t t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; ++k) {
+            try {
+                th.emplace_back([this, t0, n]() {
+                    uint64_t sum = 0;
+                    for (size_t i; !stop.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < pieces.size();) {
+                        const volatile uint8_t * d = pieces[i].first;
+                        for (uint64_t o = 0; o < pieces[i].second; o += 4096) { sum += d[o]; }
+                        if (i + 1 == pieces.size()) {
+                            std::fprintf(stderr, "maya-nemochonk: startup: model file pages mapped in (%lld threads) "
+                                                 "in %.0f ms, at %.0f ms\n", (long long) n,
+                                         std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - t0).count(), nc::startup_ms());
+                        }
+                    }
+                    (void) sum;
+                });
+            } catch (const std::system_error &) {
+                break;   // fewer threads (none: the upload faults the pages in itself, as before)
+            }
+        }
+    }
+    void join() {
+        stop.store(true);
+        for (auto & t : th) { if (t.joinable()) { t.join(); } }
+        th.clear();
+    }
+    ~map_prefault() { join(); }
+};
+
 const char * env_str_alias(const char * primary, const char * fallback) {
     const char * e = std::getenv(primary);
     if (e && *e) { return e; }
@@ -751,12 +815,16 @@ int run(int argc, char ** argv) {
             return fail(a.model + " is not a NemoChonk model: its architecture is \"" + arch + "\", expected \"nemochonk\"", 2);
         }
     }
+    nc::startup_phase("GGUF header checked");
     const auto t_load = std::chrono::steady_clock::now();
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
+    nc::startup_phase("model file parsed and mapped");
+    map_prefault prefault;   // destroyed (joined) before m
+    prefault.start(*m);
     const nc::hparams & hp = m->hp;
     const auto shape_error = nc::kv_validate_shape(a.kv, hp);
     if (!shape_error.empty()) { return fail(shape_error, 2); }
@@ -919,6 +987,7 @@ int run(int argc, char ** argv) {
             c.rhelper_name = a.rhelper;
             c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);
+            nc::startup_phase("backend ready (CUDA init, planner, weight upload, buffers)");
 #endif
         }
     } catch (const nc::unsafe_gpu_error & e) {
@@ -967,6 +1036,22 @@ int run(int argc, char ** argv) {
                                    (std::getenv("MAYA_NC_VISION_CPU") == nullptr ||
                                     std::string(std::getenv("MAYA_NC_VISION_CPU")) != "1");
             if (want_vgpu) { vision_gpu = a.gpus.empty() ? 0 : a.gpus[0]; }
+            // MAYA_NC_VISION_GPU=N: run the on-demand vision tower on GPU N (CUDA device id, as in --gpus) instead of
+            // the first GPU, e.g. one with more VRAM left after the weights
+            if (const char * vg = std::getenv("MAYA_NC_VISION_GPU"); want_vgpu && vg && *vg) {
+                char *     end = nullptr;
+                const long n   = std::strtol(vg, &end, 10);
+                if (end != vg && *end == '\0' && n >= 0 && n <= (long) std::numeric_limits<int>::max()) {
+                    if (!a.gpus.empty() && std::find(a.gpus.begin(), a.gpus.end(), (int) n) == a.gpus.end()) {
+                        say("maya-nemochonk: MAYA_NC_VISION_GPU=" + std::to_string(n) +
+                            " is not one of --gpus; ignored");
+                    } else {
+                        vision_gpu = (int) n;
+                    }
+                } else {
+                    say(std::string("maya-nemochonk: MAYA_NC_VISION_GPU=") + vg + " is not a GPU number; ignored");
+                }
+            }
             say("maya-nemochonk: vision mmproj " + a.mmproj_path + ": " + vision_proj->describe() +
                 (vision_gpu >= 0 ? (" (on-demand GPU " + std::to_string(vision_gpu) + ", 0 MiB resident)") : " (CPU)"));
         } catch (const std::exception & e) {
@@ -975,8 +1060,18 @@ int run(int argc, char ** argv) {
         }
     }
 
+    if (!a.mmproj_path.empty()) { nc::startup_phase("vision mmproj read"); }
+    prefault.join();   // (done long before: it only has to be over before the pages are unmapped)
     if (!be->needs_file_mappings()) {
-        m->release_file_mappings();
+        // the munmap on a background thread (4.3 s for the 60 GB file, measured) - the serve start goes on
+        // meanwhile (opt-in: MAYA_NC_UNMAP_BG=1; unset: here, as before).
+        if (env_i64("MAYA_NC_UNMAP_BG", 0, 1, 0) != 0) {
+            m->release_file_mappings_background(UINT64_C(256) << 20,
+                                                [] { nc::startup_phase("model file unmapped (background)"); });
+        } else {
+            m->release_file_mappings();
+            nc::startup_phase("model file unmapped");
+        }
     }
 
     bool ablate_loaded = false;
@@ -1204,8 +1299,11 @@ int run(int argc, char ** argv) {
     const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
+    const int      keep_points = (int) env_i64("MAYA_NC_SLOT_POINTS", 0, 64, 0);
+    const bool     keep_shared = keep_on && a.parallel > 1 && env_i64("MAYA_NC_SLOT_SHARE", 0, 1, 1) == 1;
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
+    const std::string keep_file = !file_env ? a.model + ".ncslots"
+                                            : std::string(file_env) == "off" ? std::string() : std::string(file_env);
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1237,6 +1335,8 @@ int run(int argc, char ** argv) {
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
     so.keep_min = keep_min;
+    so.keep_points = keep_points;
+    so.keep_shared = keep_shared;
     if (keep_on) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
@@ -1251,6 +1351,53 @@ int run(int argc, char ** argv) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
     }
     if (a.parallel > 1) { so.parallel = a.parallel; }
+    // MAYA_NC_PAR_DRAFT_MAX=<n> (opt-in): drafting with --parallel is on as it is; with it set, only while at most n
+    // conversations decode, else every one's token goes through the batched step; 0 (unset): always draft
+    if (a.parallel > 1 && (so.draft.mtp || so.draft.lookup)) {
+        so.par_draft_max = (int) env_i64("MAYA_NC_PAR_DRAFT_MAX", 0, 8, 0);
+        if (so.par_draft_max > 0) {
+            say(strf("maya-nemochonk: drafting with %d conversations at once: %s while at most %d decode, else "
+                     "batched steps (MAYA_NC_PAR_DRAFT_MAX=%d)",
+                     a.parallel, so.spec.c_str(), so.par_draft_max, so.par_draft_max));
+        }
+    }
+    // prefill interleave (opt-in): MAYA_NC_PREFILL_INTERLEAVE=<tokens>[,<rounds>[,<pct>]]; unset: default turns
+    if (const char * iv = std::getenv("MAYA_NC_PREFILL_INTERLEAVE"); a.parallel > 1 && iv && *iv) {
+        so.interleave_tokens = 0;
+        so.interleave_rounds = 1;
+        so.interleave_pct    = 25;
+        {
+            long long t = 0, r = 1, pc = 0;
+            const int got = std::sscanf(iv, "%lld,%lld,%lld", &t, &r, &pc);
+            if (got >= 1 && t < 0) { t = -1; }
+            if (got == 1 && t == 0 && std::string(iv) == "0") { t = -1; }  // "0": off, default turns
+            so.interleave_tokens = got >= 1 ? (int64_t) t : 0;
+            so.interleave_rounds = got >= 2 ? (int) std::max<long long>(1, std::min<long long>(r, 1024)) : 1;
+            so.interleave_pct    = got >= 3 ? (int) std::max<long long>(0, std::min<long long>(pc, 90)) : 25;
+        }
+        if (so.interleave_tokens < 0) {
+            say("maya-nemochonk: prefill interleave off (MAYA_NC_PREFILL_INTERLEAVE=0)");
+        } else {
+            say(strf("maya-nemochonk: prefill interleave: one prompt read a turn while others decode, chunks of %s, "
+                     "then %d decode round(s), more up to %d%% of the time (MAYA_NC_PREFILL_INTERLEAVE=<tokens>,"
+                     "<rounds>,<pct>; 0 = off)",
+                     so.interleave_tokens > 0 ? std::to_string((long long) so.interleave_tokens).c_str() : "the prompt step",
+                     so.interleave_rounds, so.interleave_pct));
+        }
+    }
+    // prefix share across conversations (opt-in until measured on the GPUs)
+    if (a.parallel > 1 && env_i64("MAYA_NC_PREFIX_SHARE", 0, 1, 0) == 1) {
+        if (so.turn_id < 0 || so.snapshots_max <= 0) {
+            say("maya-nemochonk: prefix share off: it needs the turn token and restore points");
+        } else {
+            so.prefix_share = true;
+            so.prefix_wait  = env_i64("MAYA_NC_PREFIX_WAIT", 0, 1, 1) == 1;
+            say(strf("maya-nemochonk: prefix share on (MAYA_NC_PREFIX_SHARE=1): a prompt starts from any conversation's "
+                     "point at the end of its system prompt (the first [INST], %d tokens in or more); prompt steps end "
+                     "there; %s", 1024, so.prefix_wait ? "a prompt whose system prompt is being read waits for that read "
+                     "(MAYA_NC_PREFIX_WAIT=0: reads it too)" : "no waiting for a read in progress (MAYA_NC_PREFIX_WAIT=0)"));
+        }
+    }
     if (vision_proj) {
         const auto & vhp    = vision_proj->hp();
         so.vision_proj      = vision_proj;
@@ -1277,6 +1424,7 @@ int run(int argc, char ** argv) {
                  (long long) file_mib, be->state_io() ? 1 : 0));
     }
     try {
+        nc::startup_phase("serve options set");
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();
         if (rc != 0) {

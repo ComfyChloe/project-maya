@@ -45,11 +45,6 @@ from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa):
 
 SWITCH_FILE = ".maya-switch.json"           # the server's note to maya.py: start this config next (a switch)
 DELETE_FILE = ".maya-delete.json"           # ... and to the next server: delete this config (it was the one running)
-GLOBAL_FILE = "global-settings.json"        # Maya's own settings, not a model's: beside the configs
-# reload_on_crash: after an engine error that leaves its state broken (a GPU fault, its slots stuck: server.CRASH_ERRORS)
-# the next request starts a fresh engine instead of the broken one.  Settings > Engine recovery; MAYA_RELOAD_ON_CRASH
-# when set wins over it.
-GLOBAL_DEFAULTS = {"reload_on_crash": True}
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (maya.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (maya.py's MM3_CONTEXTS)
@@ -66,63 +61,22 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 #  longer context has been run end to end on it yet, though Qwen4-35B-A3B is trained for 1,048,576.  Raised as the
 #  long-context runs of docs/QWEN4MOE_PLAN.md (steps 8 and 9) pass)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
-                  "qwen4moe": 32768, "nemochonk": 32768, "glimmer": 262144}
+                  "qwen4moe": 32768, "nemochonk": 32768}
 CONTEXT_TESTED_DEFAULT = 262144
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
 # its 1M reach (past CONTEXT_TESTED the page says untested) - its --kv, its settings, and what its engine does not
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "kv_streaming", "kv_resident", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
-                 "prefill_when_idle", "prefill_when_idle_min", "slot_keep")
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 QWEN4MOE_OFF = {"images": False}
 QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
-                  "kv_streaming", "kv_resident", "prefill_when_idle", "prefill_when_idle_min", "slot_keep",
-                  "expert_cache")
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
-# Muse Glimmer 1.5 30B (maya-glimmer): its GGUF read in place with --model; pictures through llama.cpp's mtmd tower
-# (--mmproj, the pack's mmproj-*.gguf), one answer at a time; DFlash2 speculative decoding when the config has a
-# --draft drafter (--drafting auto/off)
-GLIMMER_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-GLIMMER_KV = ("f16", "q8")
-GLIMMER_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "prefill_chunk", "cpu_threads")
-GLIMMER_OFF = {"parallel": 1}
-GLIMMER_NOT_YET = {"parallel": "Answers at once: Muse Glimmer answers one request at a time for now"}
-
-
-def glimmer_pictures(cfg: dict) -> bool:
-    """Whether a Muse Glimmer config reads pictures: its vision projector (--mmproj)."""
-    return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj"))
-
-
-def glimmer_mmproj_file(cfg: dict) -> str | None:
-    """The mmproj a Muse Glimmer config can read pictures with: its --mmproj, a stashed mmproj_off, or the
-    mmproj-*.gguf beside its model file (the pack's vision projector)."""
-    args = [str(a) for a in cfg.get("args") or []]
-    cur = flag(args, "--mmproj")
-    if cur:
-        return str(cur)
-    stash = cfg.get("mmproj_off")
-    if isinstance(stash, str) and stash:
-        return stash
-    model = flag(args, "--model") or flag(args, "--gguf") or flag(args, "-m")
-    if not model:
-        return None
-    try:
-        found = sorted(Path(str(model)).parent.glob("mmproj-*.gguf"))
-    except OSError:
-        return None
-    return str(found[0]) if found else None
-
-
-def glimmer_has_mmproj(cfg: dict) -> bool:
-    """Whether a Muse Glimmer config has a vision projector available (for the Images switch)."""
-    return glimmer_mmproj_file(cfg) is not None
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -140,20 +94,21 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv", "parallel")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
 #  the smallest card's VRAM - maya.py's HY4_Q4_LONG, HY4_Q4_LONG_SHARE, hy4_q4_contexts)
 HY4_Q4_LONG, HY4_Q4_LONG_SHARE = [524288, 1048576], 0.25
 HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
-# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16 or 8-bit - maya.py's hy4_stream_ram_gib)
-HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
+HY4_KV_4BIT_BYTES = 13 * (400 + 128 * 4 // 4)   # (nvfp4/rq4: 400-byte latent rows, the indexer's rows stay F32)
+# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16, 8-bit or 4-bit - maya.py's hy4_stream_ram_gib)
+HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2),
+                        "nvfp4": 13 * 400, "rq4": 13 * 400}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto, f16, 8-bit, NVFP4 or RQ4 (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -240,9 +195,9 @@ def pack_of(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
     p = flag(args, "--glm-pack") or flag(args, "--pack")
     # (Inkling 2 reads --model only, as before; maya-ling and maya-qwen4moe also read their GGUF from --gguf or -m)
-    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "qwen4moe", "nemochonk", "glimmer") and
+    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "qwen4moe", "nemochonk") and
                                          (flag(args, "--gguf") or flag(args, "-m")))
-    if not p and family(cfg) in ("ik2", "ling", "qwen4moe", "nemochonk", "glimmer") and own_gguf and cfg.get("tokenizer"):
+    if not p and family(cfg) in ("ik2", "ling", "qwen4moe", "nemochonk") and own_gguf and cfg.get("tokenizer"):
         # (maya-ik2 reads its GGUF in place: the setup's folder beside it - the tokenizer and its sources.json - stands
         #  for the pack, in the model's folder; maya-ling's and maya-qwen4moe's the same)
         return Path(str(cfg["tokenizer"])).parent
@@ -398,7 +353,7 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
-    elif family(cfg) in ("ling", "qwen4moe", "nemochonk", "glimmer") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+    elif family(cfg) in ("ling", "qwen4moe", "nemochonk") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
@@ -711,7 +666,7 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
 # shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
 # a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk")
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk", "hy4")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
@@ -785,7 +740,11 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
-        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+        kv = ["auto", "q8", "nvfp4", "rq4"]
+        if flag(cfg.get("args") or [], "--kv") == "f16":
+            kv.insert(1, "f16")
+        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
+                "kv": kv}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -793,24 +752,13 @@ def _choices(cfg: dict) -> dict:
         # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
-        kvs = str(flag(cfg.get("args") or [], "--kv", "f16")).lower()
-        streamable = cfg.get("backend") == "cuda" and (Q4S.custom_kv_args(cfg.get("args")) or kvs in ("q8", "q8_0", "int8", "q4_0", "k8v4"))
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
-                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else []),
-                "kv_streaming": streamable,   # (the Models page's KV streaming switch: --kv-streaming on|off, CUDA quantized)
-                "prefill_when_idle": True,   # (the Models page's smart prefill scheduler switch)
-                "slot_keep": True}            # (conversations parked in RAM: MAYA_Q4_SLOT_KEEP / _SLOT_CAP)
+                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
                 "images": nemochonk_has_mmproj(cfg),
-                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else []),
-                "kv_streaming": True,   # (the Models page's KV streaming switch: --kv-streaming on|off)
-                "prefill_when_idle": True,
-                "slot_keep": True}       # (conversations parked in RAM: MAYA_NC_SLOT_KEEP / _SLOT_CAP)
-    if family(cfg) == "glimmer":                     # (DFlash2 drafter: when the config's args carry --draft)
-        return {"draft": ["auto", "off"] if flag(cfg.get("args") or [], "--draft") else ["off"],
-                "images": glimmer_has_mmproj(cfg), "kv": list(GLIMMER_KV)}
+                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
@@ -866,7 +814,8 @@ def settings_of(cfg: dict) -> dict:
                    draft=hy4_draft_of(args),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+                   kv=flag(args, "--kv", "auto"),     # (the latent cache's rows: auto, the engine's default)
+                   parallel=_int(flag(args, "--parallel"), 1))   # (--parallel: n conversations in one engine)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -884,13 +833,8 @@ def settings_of(cfg: dict) -> dict:
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
-                   kv_streaming=str(flag(args, "--kv-streaming") or "").lower() in ("on", "auto"),
-                   kv_resident=_int(flag(args, "--kv-resident")),
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
-                   prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
-                   prefill_when_idle_min=_int(flag(args, "--prefill-when-idle-min"), 512),
-                   slot_keep=_slot_keep_of(env, ("Q4",)),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
@@ -898,22 +842,7 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft=nemochonk_draft_of(args),
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
-                   kv_streaming=str(flag(args, "--kv-streaming") or "").lower() == "on",
-                   kv_resident=_int(flag(args, "--kv-resident")),
-                   prefill_when_idle=str(flag(args, "--prefill-when-idle") or "").lower() in ("on", "1"),
-                   prefill_when_idle_min=_int(flag(args, "--prefill-when-idle-min"), 512),
-                   slot_keep=_slot_keep_of(env, ("NC", "Q4")),
-                   expert_cache=(None if str(flag(args, "--expert-cache") or "").strip().lower() in ("", "auto")
-                                 else _int(flag(args, "--expert-cache"))),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
-        return out
-    if family(cfg) == "glimmer":                       # (maya-glimmer's own defaults where the config names none)
-        kv = str(flag(args, "--kv", "f16")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        dr = "off" if not flag(args, "--draft") or \
-            str(flag(args, "--drafting", "auto")).lower() in ("off", "none", "0", "false") else "auto"
-        out.update(images=glimmer_pictures(cfg), parallel=1, kv=kv, draft=dr,
-                   prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
         kv = str(env.pop("IK2_KV", "f16")).lower()     # (its cache: Settings' KV cache, not a variable of the page's)
@@ -1017,24 +946,6 @@ def _dec(s: dict, key: str, lo: float, hi: float, what: str):
     return v
 
 
-def _slot_keep_of(env: dict, prefixes) -> int:
-    """Conversations parked in RAM (the --parallel slots' keep: MAYA_<P>_SLOT_KEEP=1 and MAYA_<P>_SLOT_CAP N):
-    0 = off, else the cap (the default 4 when the cap is not given)."""
-    def get(n):
-        for p in prefixes:
-            for k in (f"MAYA_{p}_{n}", f"STRATA_{p}_{n}"):
-                if k in env:
-                    return str(env[k]).strip().lower()
-        return None
-    if get("SLOT_KEEP") in ("1", "on", "true", "yes"):
-        cap = get("SLOT_CAP")
-        try:
-            return max(0, min(64, int(cap))) if cap not in (None, "") else 4
-        except ValueError:
-            return 4
-    return 0
-
-
 def _reserve_gb_out(v):
     """--reserve-gb as the Engine settings show it: None, one number for every GPU, or "A,B" (one per GPU, in order)."""
     if v is None or str(v).strip() == "":
@@ -1073,8 +984,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS,
-             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS,
-             "glimmer": GLIMMER_KEYS}.get(fam, GLM_KEYS)
+             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "qwen4moe":                              # (Qwen4-35B-A3B: what its engine does not have yet, said)
         off = dict(QWEN4MOE_OFF, images=qwen4moe_has_mmproj(cfg))   # (pictures: on where the config has --mmproj)
@@ -1092,13 +1002,6 @@ def apply(cfg: dict, settings: dict) -> dict:
         if not_yet:
             raise ValueError(NEMOCHONK_NOT_YET[not_yet[0]])
         known += tuple(NEMOCHONK_NOT_YET)
-    if fam == "glimmer":
-        not_yet = sorted(k for k in set(settings) & set(GLIMMER_NOT_YET)
-                         if settings[k] not in (None, "") and settings[k] != GLIMMER_OFF.get(k)
-                         and not (k == "images" and not settings[k]))
-        if not_yet:
-            raise ValueError(GLIMMER_NOT_YET[not_yet[0]])
-        known += tuple(GLIMMER_NOT_YET)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != HY4_OFF.get(k))
@@ -1169,7 +1072,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "nemochonk", "ling", "glimmer") \
+    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "nemochonk", "ling") \
         else None
     if fam == "qwen4moe":
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
@@ -1204,24 +1107,6 @@ def apply(cfg: dict, settings: dict) -> dict:
                 args += ["--kv", kv]
             elif kv == "q8" or "--kv" in args:
                 args = set_flag(args, "--kv", kv)
-        if "kv_streaming" in settings:
-            # (--kv-streaming on: the whole cache history in pinned RAM, the newest positions in VRAM; auto: the
-            #  engine's own up to 32768; off: all in VRAM. CUDA with a quantized cache: q8, q4_0, k8v4, KVarN)
-            want = bool(settings.get("kv_streaming"))
-            cur = str(flag(args, "--kv-streaming") or "").lower()
-            if want and cur not in ("on", "auto"):
-                if cfg.get("backend") != "cuda":
-                    raise ValueError("KV streaming: the CUDA backend only")
-                args = set_flag(args, "--kv-streaming", "on")
-            elif not want and cur in ("on", "auto"):
-                args = set_flag(args, "--kv-streaming", "off")
-            kr = _num(s, "kv_resident", 256, 1048576, "Positions kept in VRAM")
-            if want:
-                args = set_flag(args, "--kv-resident", kr) if kr is not None else drop_flag(args, "--kv-resident")
-            elif cur in ("on", "auto"):
-                args = drop_flag(args, "--kv-resident")
-        if str(flag(args, "--kv-streaming") or "").lower() in ("on", "auto") and kv in ("f16", "fp16"):
-            raise ValueError("KV streaming needs a quantized KV cache: pick Q8, or turn KV streaming off")
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
@@ -1235,31 +1120,6 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
-        if "prefill_when_idle" in settings:
-            # (--prefill-when-idle: a prompt chunk of at least --prefill-when-idle-min tokens waits while a slot
-            #  decodes; a smaller fresh read - an agentic turn's few hundred tokens - goes at once)
-            if bool(settings.get("prefill_when_idle")):
-                args = set_flag(args, "--prefill-when-idle", "on")
-                pw = _num(s, "prefill_when_idle_min", 1, 65536, "Defer prefills of at least")
-                args = set_flag(args, "--prefill-when-idle-min", pw) if pw is not None else drop_flag(args, "--prefill-when-idle-min")
-            else:
-                args = drop_flag(args, "--prefill-when-idle")
-                args = drop_flag(args, "--prefill-when-idle-min")
-        if "slot_keep" in settings:
-            # (conversations parked in RAM: MAYA_Q4_SLOT_KEEP=1 + MAYA_Q4_SLOT_CAP N; 0 = off, the env keys go)
-            n = _num(s, "slot_keep", 0, 64, "Conversations parked in RAM")
-            n = 0 if n is None else int(n)
-            env2 = dict(out.get("env") or {})
-            for name in ("MAYA_Q4_SLOT_KEEP", "MAYA_Q4_SLOT_CAP"):
-                for k in maya_names.both_names(name):
-                    env2.pop(k, None)
-            if n > 0:
-                env2["MAYA_Q4_SLOT_KEEP"] = "1"
-                env2["MAYA_Q4_SLOT_CAP"] = str(n)
-            if env2:
-                out["env"] = env2
-            else:
-                out.pop("env", None)
     elif fam == "nemochonk":
         args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
@@ -1288,23 +1148,6 @@ def apply(cfg: dict, settings: dict) -> dict:
             if "custom" in can["kv"]:
                 args = NCKV.without_profile(args)
             args = set_flag(args, "--kv", kv)
-        if "kv_streaming" in settings:
-            # (--kv-streaming on: the whole cache history in pinned RAM, the newest positions in VRAM; off: all in VRAM)
-            # (the engine's own default, auto/absent, is left alone: a page that shows it off does not force it)
-            want = bool(settings.get("kv_streaming"))
-            cur = str(flag(args, "--kv-streaming") or "").lower()
-            if want and cur != "on":
-                args = set_flag(args, "--kv-streaming", "on")
-            elif not want:
-                if cur == "on":
-                    args = set_flag(args, "--kv-streaming", "off")
-                args = drop_flag(args, "--kv-resident")
-            kr = _num(s, "kv_resident", 256, 1048576, "Positions kept in VRAM")
-            if want:
-                args = set_flag(args, "--kv-resident", kr) if kr is not None else drop_flag(args, "--kv-resident")
-        if "expert_cache" in settings:
-            ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
-            args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:
@@ -1321,65 +1164,6 @@ def apply(cfg: dict, settings: dict) -> dict:
                 out["installer"]["drafting"] = mode
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
         args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
-        for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
-                                        ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
-            v = _num(s, key, lo, hi, what)
-            args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
-        if "prefill_when_idle" in settings:
-            # (--prefill-when-idle: a prompt chunk of at least --prefill-when-idle-min tokens waits while a slot
-            #  decodes; a smaller fresh read - an agentic turn's few hundred tokens - goes at once)
-            if bool(settings.get("prefill_when_idle")):
-                args = set_flag(args, "--prefill-when-idle", "on")
-                pw = _num(s, "prefill_when_idle_min", 1, 65536, "Defer prefills of at least")
-                args = set_flag(args, "--prefill-when-idle-min", pw) if pw is not None else drop_flag(args, "--prefill-when-idle-min")
-            else:
-                args = drop_flag(args, "--prefill-when-idle")
-                args = drop_flag(args, "--prefill-when-idle-min")
-        if "slot_keep" in settings:
-            # (conversations parked in RAM: MAYA_NC_SLOT_KEEP=1 + MAYA_NC_SLOT_CAP N; 0 = off, the env keys go;
-            #  the Q4 names are the engine's aliases, so they go too: a config written with them turns off cleanly)
-            n = _num(s, "slot_keep", 0, 64, "Conversations parked in RAM")
-            n = 0 if n is None else int(n)
-            env2 = dict(out.get("env") or {})
-            for name in ("MAYA_NC_SLOT_KEEP", "MAYA_NC_SLOT_CAP", "MAYA_Q4_SLOT_KEEP", "MAYA_Q4_SLOT_CAP"):
-                for k in maya_names.both_names(name):
-                    env2.pop(k, None)
-            if n > 0:
-                env2["MAYA_NC_SLOT_KEEP"] = "1"
-                env2["MAYA_NC_SLOT_CAP"] = str(n)
-            if env2:
-                out["env"] = env2
-            else:
-                out.pop("env", None)
-    elif fam == "glimmer":
-        # (maya-glimmer: --max-context above; the GPUs through the config's gpu list and an equal --tensor-split; the
-        #  cache F16 or Q8; DFlash2 drafting auto/off where the config has a --draft; prompt chunk and CPU threads)
-        if gpus != gpus_of(cfg):
-            n = len(set(gpus))
-            args = set_flag(args, "--tensor-split", ",".join(f"{1.0 / n:g}" for _ in range(n))) if n > 1 else \
-                drop_flag(args, "--tensor-split")
-        if "images" in settings:                    # (--mmproj: the pack's vision projector; off stashes it as mmproj_off)
-            cur_mm = flag(args, "--mmproj")
-            if s.get("images") and not cur_mm:
-                saved_mm = out.pop("mmproj_off", None) or glimmer_mmproj_file(cfg)
-                if not saved_mm:
-                    raise ValueError("Images: this config has no vision projector (no --mmproj, and no mmproj-*.gguf "
-                                     "beside its model file)")
-                args = set_flag(args, "--mmproj", str(saved_mm))
-            elif not s.get("images") and cur_mm:
-                out["mmproj_off"] = cur_mm
-                args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "f16").lower()
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        args = set_flag(args, "--kv", kv)
-        shown_dr = "off" if not flag(args, "--draft") or \
-            str(flag(args, "--drafting", "auto")).lower() in ("off", "none", "0", "false") else "auto"
-        if "draft" in settings and settings["draft"] != shown_dr:
-            if settings["draft"] not in can["draft"]:
-                raise ValueError("Drafting: this config has no DFlash2 drafter (add --draft <file> to its args)")
-            args = set_flag(args, "--drafting", "auto" if settings["draft"] == "auto" else "off")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
@@ -1443,6 +1227,33 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--tp")
         else:
             args = set_flag(args, "--tp", _num(s, "tp", 0, max(2, len(set(gpus))), "Tensor parallel", none_ok=False))
+        # (Answers at once: --parallel, n conversations in one engine - written where it changes, 1-8)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
+        if par > 1:   # (what the engine refuses with --parallel N: said here, not at the next start)
+            bad = []
+            tpv = flag(args, "--tp")
+            if tpv not in (None, "auto") and str(tpv) not in ("0", "1"):
+                bad.append("--tp above 1")
+            for fl in ("--gpu-fetch", "--snap-every", "--kv-spill"):
+                v = flag(args, fl)
+                if v is None:
+                    continue
+                if fl == "--gpu-fetch" and str(v).lower() in ("off", "0"):
+                    continue
+                if fl == "--snap-every" and str(v) in ("0", ""):
+                    continue
+                if fl == "--kv-spill" and str(v).lower() == "off":
+                    continue
+                bad.append(fl)
+            envc = out.get("env") or {}
+            if str(envc.get("HY4_FETCH", "off")).strip().lower() not in ("", "off", "0"):
+                bad.append("HY4_FETCH")
+            if str(envc.get("HY4_KV_GROW", "0")).strip().lower() not in ("", "0"):
+                bad.append("HY4_KV_GROW")
+            if bad:
+                raise ValueError("Answers at once: not with " + ", ".join(bad) +
+                                 " (the engine refuses --parallel there)")
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
         args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         ch = _num(s, "prefill_chunk", 64, 65536, "Prompt chunk")
@@ -1451,10 +1262,11 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
         # (the latent cache's rows: auto - the engine's default, F16 where they fit - writes no flag; 8-bit rows (the
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
-        #  the default) --kv q8; a config's own --kv f16 stays offered as it is)
+        #  the default) --kv q8; nvfp4 / rq4: the 4-bit rows (400 bytes a row, opt-in); a config's own --kv f16 stays
+        #  offered as it is)
         kv = str(s.get("kv") or "auto")
-        if kv not in ("auto", "q8") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
-            raise ValueError("KV cache: auto or 8-bit")
+        if kv not in ("auto", "q8", "nvfp4", "rq4") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
+            raise ValueError("KV cache: auto, 8-bit, NVFP4 or RQ4")
         args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
         # (images: on is the engine's default when the pack has the tower - no flag; off gives its room to the model.
         #  On a card with no room for a picture beside the model the engine itself starts text only and says so)
@@ -1710,42 +1522,6 @@ def write(path: Path, cfg: dict):
     os.replace(tmp, p)
 
 
-def global_path(root: Path) -> Path:
-    """Where Maya's own settings are kept: global-settings.json beside the model configs."""
-    return Path(root) / GLOBAL_FILE
-
-
-def global_settings(root: Path) -> dict:
-    """Maya's own settings (Settings > Engine recovery): the defaults, then what global-settings.json says.  A file
-    that is not there, or a value of the wrong type, keeps the default."""
-    out = dict(GLOBAL_DEFAULTS)
-    try:
-        doc = json.loads(global_path(root).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return out
-    if isinstance(doc, dict):
-        for k, v in doc.items():
-            if k in GLOBAL_DEFAULTS and isinstance(v, bool):
-                out[k] = v
-    return out
-
-
-def save_global_settings(root: Path, patch: dict) -> dict:
-    """global-settings.json with `patch` written into it - a ValueError for a setting that is not known, or a value
-    that is not true / false (nothing written then).  Returns the settings as they now are."""
-    if not isinstance(patch, dict):
-        raise ValueError("the settings must be a JSON object")
-    out = global_settings(root)
-    for k, v in patch.items():
-        if k not in GLOBAL_DEFAULTS:
-            raise ValueError(f"unknown setting {k!r}")
-        if not isinstance(v, bool):
-            raise ValueError(f"{k} must be true or false")
-        out[k] = v
-    write(global_path(root), out)
-    return out
-
-
 def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
     """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each; for
     NemoChonk (whose shards live in Maya-L/ and vision/ subfolders), sums its GGUF shards and vision projector."""
@@ -1816,7 +1592,7 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"),
                         {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2", "ling": "ling", "qwen4moe": "qwen4moe",
-                         "nemochonk": "nemochonk", "glimmer": "glimmer",
+                         "nemochonk": "nemochonk",
                          "hy4": "hy4-q4" if hy4_plain(cfg) else "hy4"}.get(family(cfg), ""))
     hy4_fits = hy4_contexts(cfg) if family(cfg) == "hy4" else []
     ik2 = family(cfg) == "ik2"
@@ -1895,8 +1671,7 @@ def describe(path: Path, running: str | None) -> dict:
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
-                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS,
-                         "glimmer": GLIMMER_CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -2099,19 +1874,25 @@ def hy4_room(cfg: dict) -> dict | None:
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
 
-        def one(ctx: int, q8: bool):
+        def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
+                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp, dfly2=dfly2)
 
         def need_vram(ctx: int):
-            if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+            if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
+                return one(ctx, kv if kv in ("f16", "q8", "nvfp4", "rq4") else "f16")
+            return min(one(ctx, "f16"), one(ctx, "q8"))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
-        rows = {c: maya.hy4_kv_rows(one(c, False), one(c, True), usable, kv) for c in HY4_CONTEXTS}
+
+        def rows_for(c: int) -> str | None:
+            if kv in ("f16", "q8", "nvfp4", "rq4"):
+                n = one(c, kv)
+                return kv if n is not None and n <= usable else None
+            return maya.hy4_kv_rows(one(c, "f16"), one(c, "q8"), usable, None)
+        rows = {c: rows_for(c) for c in HY4_CONTEXTS}
         # (KV streaming, the engine's --kv-streaming auto: a context the VRAM holds only with the global layers' older
         #  rows in RAM, where this PC's RAM holds them - as the setup's hy4_fit offers it)
         ram = None if flag(args, "--kv-streaming") == "off" else maya.hy4_ram_for_rows(
@@ -2254,12 +2035,14 @@ def hy4_contexts(cfg: dict) -> list:
 def hy4_context_check(cfg: dict, new: dict):
     """apply's: a ValueError where Hy4-Flash's config `new` (cfg with the page's settings) asks for a context that
     does not fit its cards - the engine would stop at every start from then on.  A context up to the config's own on
-    the same cards with the same VRAM kept free passes as it is (the setup worked it out; less never needs more).
-    True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
+    the same cards, with the same VRAM kept free and the same KV row format, passes as it is (the setup worked it out;
+    less never needs more).  True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
     if hy4_plain(cfg):
         return False
     ctx, cur = _int(flag(new.get("args") or [], "--max-context"), 32768), settings_of(cfg)["context"]
-    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and         flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb")
+    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and \
+        flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb") and \
+        flag(new.get("args") or [], "--kv") == flag(cfg.get("args") or [], "--kv")
     if same and ctx <= cur:
         return False
     room = hy4_room(new)
@@ -2312,24 +2095,11 @@ def listing(root: Path, running: str | None) -> dict:
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
-    nv_extra: dict = {}
-    nv_solo = None
-    if backend == "intel":                       # (the NVIDIA card a mixed run uses as the experts helper: name it)
-        try:
-            import setup as SU2
-            nv_extra = {int(g["index"]): g for g in (SU2.gpus() or [])}
-            nv_solo = next(iter(nv_extra.values()), None) if len(nv_extra) == 1 else None
-        except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
-            nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
-                nv = nv_extra.get(i) or nv_solo or {}
-                nm = nv.get("name")
-                if nm and backend == "intel":
-                    nm += " (experts helper)"
-                gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
+                gpus.append({"index": i, "name": None, "vram_gb": None})
     return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
 
 
