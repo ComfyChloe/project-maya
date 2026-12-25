@@ -189,7 +189,8 @@ class Reading(Base):
         self.assertEqual(M.apply(auto, M.shown_settings(auto))["args"], auto["args"])   # (what it shows: no change)
 
     def test_pictures_where_the_setup_wrote_the_vision_file(self):
-        """--mmproj (written only where the built engine takes it): pictures on, but never on Intel yet (plan D3)."""
+        """--mmproj (written only where the built engine takes it): pictures on - the vision tower is CPU code
+        (q4_vision.cpp), so the Intel (SYCL) build reads pictures too (the old 'never on Intel yet' gate removed)."""
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
         cfg["args"] += ["--mmproj", str(self.model / "mmproj-F16.gguf")]
@@ -197,9 +198,11 @@ class Reading(Base):
         M.apply(cfg, {"images": True})                                     # (what it is: fine)
         _, arc = setup_config(self.root, self.models, backend="intel")
         arc["args"] += ["--mmproj", str(self.model / "mmproj-F16.gguf")]
-        self.assertEqual((M.choices(arc)["images"], M.settings_of(arc)["images"]), (False, False))
-        with self.assertRaisesRegex(ValueError, "vision projector"):
-            M.apply(arc, {"images": True})
+        self.assertEqual((M.choices(arc)["images"], M.settings_of(arc)["images"]), (True, True))
+        M.apply(arc, {"images": True})                                     # (the SYCL build's tower is CPU: on too)
+        # (a stashed mmproj_off still offers the switch: Images can be turned back on)
+        off = dict(arc, args=[a for a in arc["args"] if a != "--mmproj"], mmproj_off=str(self.model / "mmproj-F16.gguf"))
+        self.assertTrue(M.choices(off)["images"])
 
     def test_the_contexts_offered(self):
         quant_files(self.model)

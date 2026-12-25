@@ -663,16 +663,14 @@ def qwen4moe_files(cfg: dict) -> list:
 
 
 def qwen4moe_pictures(cfg: dict) -> bool:
-    """Whether a Qwen4-35B-A3B config reads pictures: the setup wrote its vision file (--mmproj, only where the built
-    engine takes it), and never on Intel for now (plan D3)."""
-    return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj")) and cfg.get("backend") != "intel"
+    """Whether a Qwen4-35B-A3B config reads pictures: the setup wrote its vision file (--mmproj).  The vision tower is
+    CPU code (q4_vision.cpp), so the Intel (SYCL) build reads pictures too."""
+    return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj"))
 
 
 def qwen4moe_has_mmproj(cfg: dict) -> bool:
-    """Whether a Qwen4-35B-A3B config has a vision file available (active --mmproj or stashed mmproj_off, non-Intel)."""
-    return cfg.get("backend") != "intel" and (
-        qwen4moe_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
-    )
+    """Whether a Qwen4-35B-A3B config has a vision file available (active --mmproj or stashed mmproj_off)."""
+    return qwen4moe_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
 
 
 _q4_mtp: dict = {}
