@@ -975,7 +975,9 @@ function glimmerFields(m, d, s, ch, gpus) {
         hint=${m.choices.images ? "Reads pictures in chats through llama.cpp's vision tower (the pack's mmproj, on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This config has no vision projector (no --mmproj, and no mmproj-*.gguf beside its model file)."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} k="parallel" off=${true} label="Answers at once" hint="Coming soon: Muse Glimmer answers one request at a time for now."/>`]},
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Conversations answered at once, 1 to 6; they share one KV pool of the context size. Pictures need 1.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${6} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} k="kv" label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="F16 (the default): the sharper cache. Q8 (int8 rows): about half the KV memory at long contexts.">

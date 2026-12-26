@@ -135,7 +135,7 @@ static const char * USAGE =
     "  --drafting auto|off      use the --draft drafter, or decode plain tokens (default auto)\n"
     "  --slots N                conversation caches kept for prefix reuse across sessions (default 4, 1..8)\n"
     "  --stat-every N           a STAT line (live decode rate, DFlash2 drafts kept) every N tokens (default 8, 0: none)\n"
-    "  --parallel N             conversations at once (only 1 supported)\n"
+    "  --parallel N             conversations at once, 1..8 (several: a GEN carries rid=<id>; unified KV pool)\n"
     "  --ablate F | --ablate-default on|off   accepted (no ablation direction in this engine)\n"
     "  --layer-split L          accepted (llama.cpp splits the layers itself: --tensor-split)\n"
     "  --reserve-gb F           accepted (ignored)\n"
@@ -239,7 +239,7 @@ static bool parse_args(int argc, char ** argv, options & o, std::string & err) {
         }
         if (a == "--parallel") {
             long long v = 0;
-            if (i + 1 >= argc || !to_int(argv[++i], v) || v < 1) { err = "--parallel needs a number from 1 up"; return false; }
+            if (i + 1 >= argc || !to_int(argv[++i], v) || v < 1 || v > 8) { err = "--parallel needs a number from 1 to 8"; return false; }
             o.parallel = (int) v;
             continue;
         }
@@ -902,6 +902,234 @@ static bool load_vision(engine_state * S, const options & o, std::string & err) 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------------------------------------------
+// several conversations at once (--parallel N): one llama.cpp context, unified KV pool (n_seq_max = N, kv_unified);
+// each request (a GEN with rid=<id>) runs on its own sequence id; the loop reads stdin between steps and advances the
+// live requests in turn.  Text only (GENI refuses), no drafting in this path.
+struct mjob {
+    long long rid = -1;
+    int       seq = -1;
+    std::vector<llama_token> ids;
+    int       n_prompt = 0;
+    int       pos = 0;
+    long long max_new = 0;
+    samp_params sp;
+    std::mt19937 rng;
+    std::vector<llama_token> recent;
+    long long n_gen = 0;
+    llama_token tok = -1;
+    bool      pending = false;
+    bool      cancel = false;
+    bool      done = false;
+    std::string finish;
+    double    t_prompt0 = 0.0, prompt_ms = 0.0, t_dec = 0.0;
+};
+
+static bool try_next_line(engine_state * S, std::string & out) {
+    std::lock_guard<std::mutex> lk(S->q_mu);
+    if (S->q.empty()) { return false; }
+    out = std::move(S->q.front());
+    S->q.pop_front();
+    return true;
+}
+
+static bool decode_one_token(engine_state * S, llama_token tok, int pos, llama_seq_id seq) {
+    llama_batch & b = S->batch;
+    b.n_tokens = 1;
+    b.token[0] = tok;
+    b.pos[0] = (llama_pos) pos;
+    b.n_seq_id[0] = 1;
+    b.seq_id[0][0] = seq;
+    b.logits[0] = 1;
+    const int rc = llama_decode(S->ctx, b);
+    if (rc != 0) {
+        say(fmt("maya-glimmer: llama_decode failed (%d) at position %d (1 token, seq %d)", rc, pos, (int) seq));
+        return false;
+    }
+    return true;
+}
+
+static void serve_multi(engine_state * S, const options & o, bool & quit) {
+    const int n_par = o.parallel;
+    const int n_ctx = (int) llama_n_ctx(S->ctx);
+    std::vector<mjob> jobs;
+    size_t rr = 0;
+    auto split = [](const std::string & l) {
+        std::vector<std::string> out;
+        size_t a = 0;
+        while (a < l.size()) {
+            while (a < l.size() && l[a] == ' ') { ++a; }
+            size_t b = a;
+            while (b < l.size() && l[b] != ' ') { ++b; }
+            if (b > a) { out.push_back(l.substr(a, b - a)); }
+            a = b;
+        }
+        return out;
+    };
+    auto emit_err = [&](long long rid, const std::string & msg) {
+        emit(fmt("ERR %lld %s\n", rid, msg.c_str()));
+        emit(fmt("DONE %lld 0 0 0.0 0.0 cancel 0 0 0 0 0\n", rid));
+    };
+    for (;;) {
+        if (quit) { break; }
+        std::string line;
+        while (!quit && try_next_line(S, line)) {
+            if (line.empty()) { continue; }
+            if (line == "QUIT") { quit = true; break; }
+            if (line.rfind("STOP", 0) == 0 || line.rfind("PAUSE", 0) == 0) {
+                const auto f = split(line);
+                long long rid = -1;
+                if (f.size() >= 2 && to_int(f[1], rid)) {
+                    for (auto & j : jobs) { if (!j.done && j.rid == rid) { j.cancel = true; } }
+                } else {
+                    for (auto & j : jobs) { if (!j.done) { j.cancel = true; } }
+                }
+                continue;
+            }
+            if (line.rfind("GENI ", 0) == 0) {
+                const auto f = split(line);
+                long long rid = -1;
+                for (size_t k = 2; k < f.size(); ++k) {
+                    if (f[k].rfind("rid=", 0) == 0) { to_int(f[k].substr(4), rid); }
+                    if (f[k].find('=') == std::string::npos) { break; }
+                }
+                emit_err(rid, "GENI: pictures are one conversation at a time in this engine (run without --parallel)");
+                continue;
+            }
+            if (line.rfind("GEN ", 0) != 0) { continue; }        // unknown control line: ignore
+            const auto f = split(line);
+            if (f.size() < 3) { emit_err(-1, "GEN line is too short"); continue; }
+            long long max_new = 0, rid = -1;
+            if (!to_int(f[1], max_new) || max_new < 1) { emit_err(-1, "GEN max_new is not a number"); continue; }
+            samp_params sp;
+            size_t ti = 2;
+            for (; ti < f.size(); ++ti) {
+                const std::string & t = f[ti];
+                const size_t eq = t.find('=');
+                if (eq == std::string::npos) { break; }
+                const std::string k = t.substr(0, eq), v = t.substr(eq + 1);
+                double d = 0; long long i64 = 0;
+                if (k == "temperature") { if (to_double(v, d)) sp.temperature = d; }
+                else if (k == "top_p") { if (to_double(v, d)) sp.top_p = d; }
+                else if (k == "top_k") { if (to_int(v, i64)) sp.top_k = (int) i64; }
+                else if (k == "min_p") { if (to_double(v, d)) sp.min_p = d; }
+                else if (k == "seed") { if (to_int(v, i64)) sp.seed = i64; }
+                else if (k == "penalty_repeat") { if (to_double(v, d)) sp.penalty_repeat = d; }
+                else if (k == "penalty_freq") { if (to_double(v, d)) sp.penalty_freq = d; }
+                else if (k == "penalty_present") { if (to_double(v, d)) sp.penalty_present = d; }
+                else if (k == "penalty_last_n") { if (to_int(v, i64)) sp.penalty_last_n = (int) i64; }
+                else if (k == "think_budget") { if (to_int(v, i64)) sp.think_budget = i64; }
+                else if (k == "think_end") { if (to_int(v, i64)) sp.think_end = (int) i64; }
+                else if (k == "think_end_also") { if (to_int(v, i64)) sp.think_end_also = (int) i64; }
+                else if (k == "rid") { if (!to_int(v, rid)) { rid = -1; } }
+            }
+            if (rid < 0) { emit_err(-1, "GEN needs rid=<id> when several conversations run"); continue; }
+            bool dup = false;
+            for (auto & j : jobs) { if (!j.done && j.rid == rid) { dup = true; } }
+            if (dup) { emit_err(rid, "request already running"); continue; }
+            std::vector<llama_token> ids;
+            bool bad = ti >= f.size();
+            if (!bad) {
+                const std::string & tids = f[ti];
+                size_t a = 0;
+                while (a <= tids.size()) {
+                    size_t b = tids.find(',', a);
+                    if (b == std::string::npos) { b = tids.size(); }
+                    if (b > a) {
+                        long long v = 0;
+                        if (!to_int(tids.substr(a, b - a), v)) { bad = true; break; }
+                        ids.push_back((llama_token) v);
+                    }
+                    if (b == tids.size()) { break; }
+                    a = b + 1;
+                }
+            }
+            if (bad || ids.empty()) { emit_err(rid, "GEN token ids are malformed or empty"); continue; }
+            if ((long long) ids.size() + max_new > n_ctx) { emit_err(rid, "the prompt and max_new do not fit the context pool"); continue; }
+            int seq = -1;
+            for (int s2 = 0; s2 < n_par && seq < 0; ++s2) {
+                bool used = false;
+                for (auto & j : jobs) { if (!j.done && j.seq == s2) { used = true; } }
+                if (!used) { seq = s2; }
+            }
+            if (seq < 0) { emit_err(rid, "all conversations are busy"); continue; }
+            mjob j;
+            j.rid = rid; j.seq = seq; j.ids = std::move(ids);
+            j.n_prompt = (int) j.ids.size(); j.max_new = max_new; j.sp = sp;
+            j.rng.seed(sp.seed >= 0 ? (uint32_t) sp.seed : std::random_device{}());
+            j.t_prompt0 = now_ms();
+            jobs.push_back(std::move(j));
+        }
+        if (quit) { break; }
+        bool stepped = false;
+        if (!jobs.empty()) {
+            for (size_t k = 0; k < jobs.size(); ++k) {
+                const size_t idx = (rr + k) % jobs.size();
+                mjob & j = jobs[idx];
+                if (j.done) { continue; }
+                stepped = true;
+                rr = (idx + 1) % jobs.size();
+                if (j.pos < j.n_prompt) {
+                    if (j.cancel) { j.finish = "cancel"; j.done = true; }
+                    else {
+                        const int cap = S->chunk > 0 ? std::min(S->chunk, S->batch_cap) : S->batch_cap;
+                        const int n = std::min(j.n_prompt - j.pos, cap);
+                        const bool last = (j.pos + n >= j.n_prompt);
+                        if (!decode_chunk(S, j.ids, j.pos, n, last, (llama_seq_id) j.seq)) { j.finish = "cancel"; j.done = true; }
+                        else {
+                            j.pos += n;
+                            if (last) {
+                                j.prompt_ms = now_ms() - j.t_prompt0;
+                                j.t_dec = now_ms();
+                                const int w = j.sp.penalty_last_n < 0 ? j.n_prompt : std::min<int>(j.n_prompt, j.sp.penalty_last_n);
+                                if (j.sp.penalties_on() && w > 0) { j.recent.assign(j.ids.end() - w, j.ids.end()); }
+                                const llama_token t = sample_row(logits_row(S), S->n_vocab, j.sp, j.rng, j.recent);
+                                if (t < 0 || t >= S->n_vocab) { j.finish = "cancel"; j.done = true; }
+                                else {
+                                    emit(fmt("T %lld %d\n", j.rid, (int) t));
+                                    j.recent.push_back(t);
+                                    j.n_gen = 1;
+                                    if (llama_vocab_is_eog(S->vocab, t)) { j.finish = "stop"; j.done = true; }
+                                    else if (j.n_gen >= j.max_new) { j.finish = "length"; j.done = true; }
+                                    else { j.tok = t; j.pending = true; }
+                                }
+                            }
+                        }
+                    }
+                } else if (j.pending) {
+                    if (j.cancel) { j.finish = "cancel"; j.done = true; }
+                    else if (!decode_one_token(S, j.tok, j.pos, (llama_seq_id) j.seq)) { j.finish = "cancel"; j.done = true; }
+                    else {
+                        j.pos += 1;
+                        j.pending = false;
+                        const llama_token t = sample_row(logits_row(S), S->n_vocab, j.sp, j.rng, j.recent);
+                        if (t < 0 || t >= S->n_vocab) { j.finish = "cancel"; j.done = true; }
+                        else {
+                            emit(fmt("T %lld %d\n", j.rid, (int) t));
+                            j.recent.push_back(t);
+                            j.n_gen += 1;
+                            if (llama_vocab_is_eog(S->vocab, t)) { j.finish = "stop"; j.done = true; }
+                            else if (j.n_gen >= j.max_new) { j.finish = "length"; j.done = true; }
+                            else { j.tok = t; j.pending = true; }
+                        }
+                    }
+                }
+                if (j.done) {
+                    const double decode_ms = j.t_dec > 0.0 ? now_ms() - j.t_dec : 0.0;
+                    emit(fmt("DONE %lld %lld %lld %.1f %.1f %s 0 0 0 0 0\n", j.rid, j.n_gen, (long long) j.n_prompt,
+                             j.prompt_ms, decode_ms, j.finish.empty() ? "length" : j.finish.c_str()));
+                    llama_memory_seq_rm(llama_get_memory(S->ctx), j.seq, -1, -1);
+                    jobs.erase(jobs.begin() + (long) idx);
+                    rr = 0;
+                }
+                break;
+            }
+        }
+        if (!stepped) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+    }
+}
+
 // one GEN request
 static void handle_gen(engine_state * S, const std::string & line, bool & quit) {
     // GEN <max_new> [key=value ...] <ids comma separated>
@@ -1573,7 +1801,8 @@ static bool load_model(engine_state * S, const options & o, std::string & err) {
     cp.n_ctx          = (uint32_t) (o.max_context > 0 ? o.max_context : llama_model_n_ctx_train(S->model));
     cp.n_batch        = (uint32_t) std::max(o.chunk, o.ubatch);
     cp.n_ubatch       = (uint32_t) o.ubatch;
-    cp.n_seq_max      = 1;
+    cp.n_seq_max      = (uint32_t) std::max(1, o.parallel);
+    cp.kv_unified     = o.parallel > 1;      // (one KV pool shared by the sequences)
     S->n_slots        = std::max(1, std::min(8, o.slots));
     S->slots.assign((size_t) S->n_slots, engine_state::conv_slot{});
     cp.n_threads      = o.threads;
@@ -1634,9 +1863,6 @@ int main(int argc, char ** argv) {
         say("maya-glimmer: error: nothing to do: give --serve (the stdio protocol) or --info");
         return 2;
     }
-    if (o.parallel > 1) {
-        say("maya-glimmer: --parallel > 1 is not supported in this engine: one conversation at a time");
-    }
 
     // llama.cpp's own log goes to stderr (stdout is the protocol)
     llama_log_set([](ggml_log_level, const char * text, void *) {
@@ -1683,14 +1909,20 @@ int main(int argc, char ** argv) {
     }
     emit(info + "\n");
     say(fmt("maya-glimmer: session is up (serve, context %d)", n_ctx));
-    emit(fmt("READY %d stop\n", n_ctx));
+    {
+        std::string rl = fmt("READY %d stop", n_ctx);
+        if (o.parallel > 1) { rl += fmt(" multi=%d", o.parallel); }
+        emit(rl + "\n");
+    }
 
     std::thread reader(stdin_reader, &S);
     reader.detach();
 
     bool quit = false;
     std::string line;
-    while (!quit && next_line(&S, line)) {
+    if (o.parallel > 1) {
+        serve_multi(&S, o, quit);
+    } else while (!quit && next_line(&S, line)) {
         if (line.empty()) { continue; }
         if (line == "QUIT") { quit = true; break; }
         if (line == "STOP" || line == "PAUSE") { continue; }  // idle: nothing to stop

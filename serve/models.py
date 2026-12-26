@@ -88,9 +88,9 @@ NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision proj
 # --draft drafter (--drafting auto/off)
 GLIMMER_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 GLIMMER_KV = ("f16", "q8")
-GLIMMER_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "prefill_chunk", "cpu_threads")
-GLIMMER_OFF = {"parallel": 1}
-GLIMMER_NOT_YET = {"parallel": "Answers at once: Muse Glimmer answers one request at a time for now"}
+GLIMMER_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "prefill_chunk", "cpu_threads", "parallel")
+GLIMMER_OFF: dict = {}
+GLIMMER_NOT_YET: dict = {}
 
 
 def glimmer_pictures(cfg: dict) -> bool:
@@ -962,7 +962,7 @@ def settings_of(cfg: dict) -> dict:
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         dr = "off" if not flag(args, "--draft") or \
             str(flag(args, "--drafting", "auto")).lower() in ("off", "none", "0", "false") else "auto"
-        out.update(images=glimmer_pictures(cfg), parallel=1, kv=kv, draft=dr,
+        out.update(images=glimmer_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv, draft=dr,
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1249,6 +1249,10 @@ def apply(cfg: dict, settings: dict) -> dict:
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        if par > 1 and s.get("images"):
+            raise ValueError("Answers at once: not with Images (pictures are one conversation at a time in this engine)")
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
     elif fam == "nemochonk":
         args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
