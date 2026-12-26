@@ -1896,7 +1896,9 @@ def describe(path: Path, running: str | None) -> dict:
     #  owner, 4 Dec 2026)
     own.update(Q4S.page_data(cfg, family(cfg), cur, gpus_of(cfg) or [0], machine_gpus, hy4_ram_gb, apu_gpu_gib))
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
+            "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda",
+            # (a two-vendor run: the config's GPUs row shows the helper card too)
+            "mixed": bool(cfg.get("mixed_gpus")), "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
             # (the model files a config runs: two configs of the same pack are engine plans of one model - the Models
@@ -2343,6 +2345,8 @@ def listing(root: Path, running: str | None) -> dict:
         except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
             nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
+        if (m.get("backend") or "cuda") != backend:    # (another engine's device numbers are its own: a CUDA config's
+            continue                                    #  "1" is no Intel device, a GLM pair is no Intel slot)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
@@ -2353,6 +2357,8 @@ def listing(root: Path, running: str | None) -> dict:
                 gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
     # every engine's own GPU list: a config's GPUs row shows the cards of ITS backend (a CUDA config its NVIDIA cards,
     # an Intel one its Arc cards), not the running model's (whose backend the main `gpus` list follows)
+    # (a GPU a config names that the PC does not list stays in this list, unnamed: the page shows it greyed out, not
+    #  tickable - ticking the placeholder used to write a GPU id this PC does not have into the config)
     by_backend = {b: (gpus if b == backend else machine_gpus(b)) for b in ("cuda", "intel", "hip")}
     # every card this PC has, each under its own engine's name space (gpus_all): a config's GPUs row lists its own
     # backend's cards first and shows another engine's cards greyed out, unclickable (no build for them yet).  The
