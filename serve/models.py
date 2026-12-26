@@ -1905,7 +1905,7 @@ def describe(path: Path, running: str | None) -> dict:
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
-                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS, "glimmer": GLIMMER_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
