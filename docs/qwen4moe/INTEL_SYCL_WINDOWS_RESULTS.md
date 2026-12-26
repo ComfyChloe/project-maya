@@ -61,8 +61,35 @@ vs 15–21, and no collapse at 1.7k).
 | long (1,718 tok, first run) | 366 | 41.1 |
 
 First request after a load: 12.6 s warm-up (kernel compile), then the numbers above (second run, kernels warm).
-The mixed pair decodes at ~41–49 tok/s; NemoChonk's 95B run holds 2 experts tiers across the two cards
+The mixed pair decodes at ~41-49 tok/s; NemoChonk's 95B run holds 2 experts tiers across the two cards
 (Intel Arc leads, RTX 3090 computes routed experts as the remote helper).
+
+### Speed tuning on the mixed run (26 Dec 2026)
+
+Settings changed one at a time through `POST /api/models/settings` (the server restarted itself, 32-36 s a time), then
+three fresh prompts (a nonce keeps the slot cache from answering): short ~22 tok, mid ~730 tok, long ~5.6k tok; warm,
+3 reps for decode. `nemochonk-nano-95b`, context 262144, images on, mixed helper mode auto (cold).
+
+| setting | short decode tok/s | mid prefill / decode | long prefill / decode |
+|---|---|---|---|
+| **as found**: chunk 256, drafting off, q8, 8T | 50.7 | 398 / 48.8 | 301 / 41.6 |
+| chunk 1024 | - | 520 / 47.3 | 399 / 47.1 |
+| chunk 2048 | - | 511 / 44.6 | 434 / 41.0 |
+| chunk 4096 | - | 513 / 46.4 | 433 / 50.6 |
+| chunk 2048, drafting auto (MTP + prompt lookup) | 63-65 | 505-512 / 56-61 | 387 / 53-54 |
+| chunk 2048, drafting auto, kv f16 | 54.8 | 527 / 48.1 | 461-465 / 46-65 |
+| chunk 2048, drafting auto, cpu threads 16 | 64.9 | 495 / 56.6 | 387 / 63.4 (noise) |
+
+- **Prompt chunk 256 -> 2048: prefill +30..44%** (5.6k prompt 301 -> 387-434 tok/s, 0.7k 398 -> 505-520), decode
+  unchanged. 4096 is no better than 2048 (the knee is at 2048).
+- **Drafting auto** (the config ran `--drafting off`): MTP drafts kept ~70% (`drafts 26 of 36 kept (mtp 26/36)`) and
+  decode gains ~10-25% warm. First answer after a start pays the SYCL draft-kernel compile (a few seconds); drafting on
+  Intel can shift a greedy answer (docs/INTEL_ARC.md), so `--drafting off` is the strict-parity choice.
+- **KV q8 vs f16**: f16 reads long prompts ~19% faster (461 vs 387) but decodes slower (54.8/48.1/46-65 vs
+  63-65/56/53) and uses 1.33 GiB more at 262144: q8 kept.
+- **CPU threads 8 vs 16**: no measurable difference (the card does the work). 8 kept.
+- Chosen: `--prefill-chunk 2048 --drafting auto --kv q8 --cpu-threads 8`; mixed helper stays auto (mode=cold:
+  the Arc holds 11022 experts, the RTX 3090 computes 3314 as rhelper, 0 RAM, 0 SSD; with MTP 3954 on the 3090).
 
 ## Reproduce
 
